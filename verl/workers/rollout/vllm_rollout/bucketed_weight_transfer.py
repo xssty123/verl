@@ -26,7 +26,7 @@ import torch
 import zmq
 from torch.multiprocessing.reductions import reduce_tensor
 
-from verl.utils.device import get_device_id, get_device_name, get_torch_device, is_support_ipc
+from verl.utils.device import get_device_id, get_device_name, get_torch_device
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -216,7 +216,7 @@ class BucketedWeightSender:
             self.shm.unlink()
             del self.shm
             self.shm = None
-        if is_support_ipc():
+        if not self.use_shm:
             get_torch_device().ipc_collect()
         get_torch_device().empty_cache()
 
@@ -340,7 +340,7 @@ class BucketedWeightReceiver:
             self.shm.close()
             del self.shm
             self.shm = None
-        if is_support_ipc():
+        if not self.use_shm:
             get_torch_device().ipc_collect()
         get_torch_device().empty_cache()
         # Ack last, after the buffer is released: the sender reclaims its bucket

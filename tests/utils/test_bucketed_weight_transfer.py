@@ -20,6 +20,7 @@ and because CUDA IPC requires distinct processes.
 import asyncio
 import multiprocessing as mp
 import uuid
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -72,6 +73,28 @@ class _FakeSocket:
 class _FakeTorchDevice:
     def synchronize(self):
         pass
+
+
+@pytest.mark.parametrize("use_shm", [True, False])
+@pytest.mark.parametrize("role", ["sender", "receiver"])
+def test_cleanup_uses_selected_transport(monkeypatch, use_shm, role):
+    from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer
+
+    device = Mock()
+    monkeypatch.setattr(bucketed_weight_transfer, "get_torch_device", lambda: device)
+    handle = "inproc://test-cleanup"
+    if role == "sender":
+        transfer = bucketed_weight_transfer.BucketedWeightSender(handle, use_shm=use_shm)
+    else:
+        transfer = bucketed_weight_transfer.BucketedWeightReceiver(handle, torch.device("cpu"), use_shm=use_shm)
+
+    transfer._cleanup()
+
+    if use_shm:
+        device.ipc_collect.assert_not_called()
+    else:
+        device.ipc_collect.assert_called_once_with()
+    device.empty_cache.assert_called_once_with()
 
 
 def test_sender_accepts_strided_tensor(monkeypatch):
