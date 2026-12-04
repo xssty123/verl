@@ -3,9 +3,11 @@
 # Based on run_qwen3_5_35b_fsdp_turbo.sh.
 set -euo pipefail
 
-: "${MODEL_PATH:?Set MODEL_PATH to the local HF checkpoint directory}"
-TRAIN_FILE=${TRAIN_FILE:-"$HOME/verl/data/geo3k/train.parquet"}
-TEST_FILE=${TEST_FILE:-"$HOME/verl/data/geo3k/test.parquet"}
+# 首次运行时，把下面三个路径改为服务器上的实际路径。
+export MODEL_PATH="${MODEL_PATH:-/你的/Qwen4-checkpoint}"
+export TRAIN_FILE="${TRAIN_FILE:-/你的/train.parquet}"
+export TEST_FILE="${TEST_FILE:-/你的/test.parquet}"
+
 NDEVICES_PER_NODE=${NDEVICES_PER_NODE:-8}
 NNODES=${NNODES:-1}
 FSDP_SIZE=${FSDP_SIZE:-$NDEVICES_PER_NODE}
