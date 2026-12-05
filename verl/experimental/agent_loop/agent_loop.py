@@ -1014,11 +1014,15 @@ class AgentLoopWorker:
                 continue
             collapsed_ids.append(token_id)
             prev_id = token_id
-        current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=True)
+        if type(self.processor).__name__ == "Qwen4VLProcessor":
+            # Qwen4 expands one visual placeholder per image/video directly from token IDs.
+            sequence_input = {"input_ids": collapsed_ids}
+        else:
+            sequence_input = {"text": [self.tokenizer.decode(collapsed_ids, skip_special_tokens=True)]}
 
         multi_modal_inputs = build_multimodal_processor_inputs(
             self.processor,
-            text=[current_text],
+            **sequence_input,
             images=images,
             videos=videos,
             audio=audios,

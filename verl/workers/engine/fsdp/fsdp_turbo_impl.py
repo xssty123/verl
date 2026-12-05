@@ -43,6 +43,19 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         if self._is_cp_enabled():
             self._process_cp_config()
 
+    def _init_language_model(self, model_cls, torch_dtype):
+        config = self.model_config.hf_config
+        if config.model_type == "qwen4_moe" and not self.engine_config.forward_only and not self._is_lora:
+            source = self.rank == 0
+            mode = "checkpoint" if source else "meta"
+            print(f"[Q4_ACTOR_INIT] rank={self.rank} source={mode}", flush=True)
+            if not source:
+                # FSDP2 broadcasts rank 0's state after sharding. Avoid materializing
+                # the full PLE table in the Transformers loader on each CPU worker.
+                with torch.device("meta"):
+                    return model_cls._from_config(config, dtype=torch_dtype).eval()
+        return super()._init_language_model(model_cls, torch_dtype)
+
     def _build_module(self):
         from fsdp_turbo.models.utils import get_model_by_name
         from fsdp_turbo.utils.model import set_fused_overrides

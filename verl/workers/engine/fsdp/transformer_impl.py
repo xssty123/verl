@@ -270,6 +270,14 @@ class FSDPEngine(BaseEngine):
 
         self.use_ulysses_sp = self.ulysses_sequence_parallel_size > 1
 
+    def _init_language_model(self, model_cls, torch_dtype):
+        return model_cls.from_pretrained(
+            pretrained_model_name_or_path=self.model_config.local_path,
+            torch_dtype=torch_dtype,
+            config=self.model_config.hf_config,
+            trust_remote_code=self.model_config.trust_remote_code,
+        )
+
     def _build_module(self):
         from verl.utils.tensor.model import get_hf_auto_model_class
         from verl.utils.tensor.torch_dtypes import PrecisionType
@@ -292,12 +300,7 @@ class FSDPEngine(BaseEngine):
             if self.model_config.model_type == "language_model":
                 auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
 
-                module = auto_class.from_pretrained(
-                    pretrained_model_name_or_path=self.model_config.local_path,
-                    torch_dtype=torch_dtype,
-                    config=self.model_config.hf_config,
-                    trust_remote_code=self.model_config.trust_remote_code,
-                )
+                module = self._init_language_model(auto_class, torch_dtype)
 
                 # Strip sub-modules listed in _verl_strip_modules (e.g.
                 # talker / code2wav for Qwen3-Omni Thinker-only training).
@@ -1036,13 +1039,44 @@ class FSDPEngine(BaseEngine):
             per_tensor_param = params.items()
         else:
             device = get_device_id()  # used when fsdp2 set cpu_offload_policy
-            per_tensor_param = (
-                (
-                    name,
-                    param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param,
-                )
-                for name, param in params.items()
-            )
+            trace_sync = os.getenv("VERL_TRACE_WEIGHT_SYNC") == "1"
+            trainable = {}
+            if trace_sync:
+                trainable = {key: p.requires_grad for key, p in self.module.named_parameters()}
+                trainable = convert_weight_keys(trainable, getattr(self.module, "_fsdp_wrapped_module", self.module))
+
+            def gather_weight(name, param):
+                if not isinstance(param, DTensor):
+                    return param
+                if trace_sync:
+                    nbytes = param.numel() * param.element_size()
+                    detail = (
+                        f"rank={torch.distributed.get_rank()} name={name} dtype={param.dtype} "
+                        f"global={tuple(param.shape)} local={tuple(param.to_local().shape)} "
+                        f"placements={param.placements} GiB={nbytes / 2**30:.4f} "
+                        f"requires_grad={trainable.get(name, 'unmapped')}"
+                    )
+                    if nbytes >= 2**30 or "ngram" in name:
+                        print(f"Q4_SYNC_BEGIN {detail}", flush=True)
+                try:
+                    return param.to(device, non_blocking=True).full_tensor()
+                except RuntimeError:
+                    if trace_sync:
+                        print(f"Q4_SYNC_FAILED {detail}", flush=True)
+                    raise
+
+            def iter_weights():
+                for name, param in params.items():
+                    if self.model_config.hf_config.model_type == "qwen4_moe" and name.endswith(
+                        ".ple.ple_embedding.ngram_embedding.weight"
+                    ):
+                        from .qwen4_ple import iter_ple_shards
+
+                        yield from iter_ple_shards(name, param, self.model_config.local_path, device, trace_sync)
+                    else:
+                        yield name, gather_weight(name, param)
+
+            per_tensor_param = iter_weights()
             per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
 
         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
