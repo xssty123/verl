@@ -288,10 +288,19 @@ class vLLMColocateWorkerExtension:
             if draft_cfg is not None:
                 yield self._get_drafter_model(), draft_cfg
 
-    def monkey_patch_model(self, vocab_size: int, banned_token_ids: Optional[list[int]] = None):
-        for model in self._iter_all_models():
+    def monkey_patch_model(
+        self,
+        vocab_size: int,
+        banned_token_ids: Optional[list[int]] = None,
+        expected_head_dtype: str | None = None,
+    ):
+        # Use a plain string across the engine RPC boundary.
+        dtype = {None: None, "torch.float32": torch.float32, "torch.bfloat16": torch.bfloat16}[expected_head_dtype]
+        for index, model in enumerate(self._iter_all_models()):
             # patch compute_logits to avoid sampling OOV and other illegal tokens
-            monkey_patch_compute_logits(model, vocab_size, banned_token_ids)
+            monkey_patch_compute_logits(
+                model, vocab_size, banned_token_ids, expected_head_dtype=dtype if index == 0 else None
+            )
             # patch weight loader to support MoE model
             patch_vllm_moe_model_weight_loader(model)
         if self._nvfp4_per_token_config is not None:

@@ -59,6 +59,8 @@ from verl.utils.profiler import (
 )
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
+from verl.workers.config.model import qwen4_head_dtype
+from verl.workers.rollout.qwen4_r3 import supports_qwen4_r3_build, validate_qwen4_routes
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
@@ -556,7 +558,9 @@ class vLLMHttpServer:
             # releases either lack the feature or under-size the routed-experts host
             # buffer and crash with an IndexError. Fail fast with an actionable message
             # instead of surfacing an opaque runtime error deep inside vLLM.
-            if _VLLM_VERSION < version.parse("0.22.0"):
+            if _VLLM_VERSION < version.parse("0.22.0") and not supports_qwen4_r3_build(
+                vllm.__version__, self.model_config.hf_config, AsyncEngineArgs
+            ):
                 raise RuntimeError(
                     "rollout.enable_rollout_routing_replay=True requires vLLM >= 0.22.0 "
                     f"(installed: {vllm.__version__}). Upgrade vLLM (e.g. `pip install -U "
@@ -598,6 +602,11 @@ class vLLMHttpServer:
         engine_args = AsyncEngineArgs.from_cli_args(args)
         usage_context = UsageContext.OPENAI_API_SERVER
         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
+        expected_head_dtype = qwen4_head_dtype(self.model_config)
+        if expected_head_dtype is not None and vllm_config.model_config.head_dtype != expected_head_dtype:
+            raise RuntimeError(
+                f"Qwen4 rollout head_dtype={vllm_config.model_config.head_dtype}, expected {expected_head_dtype}"
+            )
         vllm_config.parallel_config.data_parallel_master_port = self._dp_master_port
         if self._placement_group is not None and vllm_config.parallel_config.distributed_executor_backend == "ray":
             vllm_config.parallel_config.placement_group = self._placement_group
@@ -620,6 +629,7 @@ class vLLMHttpServer:
             kwargs={
                 "vocab_size": len(self.model_config.tokenizer),
                 "banned_token_ids": get_vision_placeholder_token_ids(self.model_config.processor),
+                **({"expected_head_dtype": str(expected_head_dtype)} if expected_head_dtype is not None else {}),
             },
         )
 
@@ -772,6 +782,7 @@ class vLLMHttpServer:
         budget_warnings = getattr(self, "_topk_budget_warnings", set())
         warn_topk_logprob_budget(sampling_params, budget_warnings)
         self._topk_budget_warnings = budget_warnings
+        actor_prompt_ids = prompt_ids
         prompt_ids = dedup_image_tokens(prompt_ids, self.model_config.processor)
         multi_modal_data = {}
         if image_data is not None:
@@ -884,6 +895,22 @@ class vLLMHttpServer:
         routed_experts = None
         if self.config.enable_rollout_routing_replay:
             routed_experts = final_res.outputs[0].routed_experts
+            if (
+                getattr(self.model_config.hf_config, "model_type", None) == "qwen4_moe"
+                and final_res.outputs[0].finish_reason != "abort"
+                and len(token_ids)
+            ):
+                validate_qwen4_routes(
+                    routed_experts, self.model_config.hf_config.text_config, final_res.prompt_token_ids, len(token_ids)
+                )
+                if list(final_res.prompt_token_ids) != list(actor_prompt_ids):
+                    raise ValueError(
+                        f"Q4 R3 prompt mismatch: actor={len(actor_prompt_ids)}, vLLM={len(final_res.prompt_token_ids)}"
+                    )
+                extra_fields["q4_r3_prompt_len"] = len(final_res.prompt_token_ids)
+                if not getattr(self, "_logged_qwen4_routes", False):
+                    logger.info("[Q4_R3_CAPTURE] shape=%s dtype=%s", routed_experts.shape, routed_experts.dtype)
+                    self._logged_qwen4_routes = True
 
         # Determine stop reason from finish_reason
         finish_reason = final_res.outputs[0].finish_reason

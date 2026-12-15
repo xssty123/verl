@@ -91,6 +91,9 @@ class SingleTurnAgentLoop(AgentLoopBase):
         response_ids = merge_result.token_ids[-len(response_mask) :] if response_mask else []
         prompt_ids = merge_result.token_ids[: len(merge_result.token_ids) - len(response_mask)]
 
+        expanded_len = output.extra_fields.pop("q4_r3_prompt_len", None)
+        if expanded_len is not None and (expanded_len != len(prompt_ids) or len(response_ids) != len(output.token_ids)):
+            raise ValueError("Qwen4 R3 token positions changed between vLLM and the single-turn agent")
         output: AgentLoopOutput = AgentLoopOutput(
             prompt_ids=prompt_ids,
             response_ids=response_ids[: self.response_length],

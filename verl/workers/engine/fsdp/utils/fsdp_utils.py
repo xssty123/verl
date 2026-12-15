@@ -497,7 +497,30 @@ def fsdp2_load_full_state_dict(model: torch.nn.Module, full_state: dict, device_
 
     cpu_offload = cpu_offload is not None
     options = StateDictOptions(full_state_dict=True, cpu_offload=cpu_offload, broadcast_from_rank0=True)
-    set_model_state_dict(model, full_state, options=options)
+    # Bound individual HCCL transfers for this host's large PLE state only.
+    from torch.distributed import _state_dict_utils as sd_utils
+
+    class ChunkedStateDist:
+        def __getattr__(self, name):
+            return getattr(dist, name)
+
+        def broadcast(self, tensor, *args, **kwargs):
+            limit = 128 * 1024 * 1024
+            if tensor.nbytes <= limit or kwargs.get('async_op', False):
+                return dist.broadcast(tensor, *args, **kwargs)
+            if not tensor.is_contiguous():
+                raise RuntimeError('Non-contiguous checkpoint tensor')
+            if dist.get_rank() == 0:
+                print(f'[Q4_INIT_CHUNK] shape={tuple(tensor.shape)} dtype={tensor.dtype} bytes={tensor.nbytes} max={limit}', flush=True)
+            for part in tensor.view(-1).split(limit // tensor.element_size()):
+                dist.broadcast(part, *args, **kwargs)
+
+    original_dist = sd_utils.dist
+    try:
+        sd_utils.dist = ChunkedStateDist()
+        set_model_state_dict(model, full_state, options=options)
+    finally:
+        sd_utils.dist = original_dist
 
     # rotary_emb is not in state_dict, so we need to broadcast it manually
     # Sort by name to ensure deterministic order across ranks. FSDP2 can return

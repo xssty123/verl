@@ -111,7 +111,7 @@ def dedup_image_tokens(prompt_ids: list[int], processor):
     ```
     """
     match processor.__class__.__name__:
-        case "Qwen2VLProcessor" | "Qwen2_5_VLProcessor" | "Qwen3VLProcessor":
+        case "Qwen2VLProcessor" | "Qwen2_5_VLProcessor" | "Qwen3VLProcessor" | "Qwen4VLProcessor":
             prompt_ids = np.array(prompt_ids)
             mask = np.ones(len(prompt_ids), dtype=bool)
             is_value = (prompt_ids == processor.image_token_id) | (prompt_ids == processor.video_token_id)

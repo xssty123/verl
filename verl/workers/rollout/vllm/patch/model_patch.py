@@ -178,7 +178,13 @@ def patch_vllm_moe_model_weight_loader(model):
 
 
 # https://github.com/vllm-project/vllm/issues/13175
-def monkey_patch_compute_logits(model, vocab_size: int, banned_token_ids: Optional[list[int]] = None):
+def monkey_patch_compute_logits(
+    model,
+    vocab_size: int,
+    banned_token_ids: Optional[list[int]] = None,
+    *,
+    expected_head_dtype: torch.dtype | None = None,
+):
     """Mask the tokens the sampler must never pick.
 
     Beyond the out-of-vocabulary tail, `banned_token_ids` covers tokens that live *inside* the
@@ -186,6 +192,7 @@ def monkey_patch_compute_logits(model, vocab_size: int, banned_token_ids: Option
     unless a real image or video sits behind them. See `get_vision_placeholder_token_ids`.
     """
     original_compute_logits = model.compute_logits
+    logged_head_dtype = False
     # Built once and cached on the device: compute_logits runs on every decode step, and
     # rebuilding the index there costs a host-to-device copy per step.
     banned_index = torch.tensor(banned_token_ids, dtype=torch.long) if banned_token_ids else None
@@ -195,9 +202,15 @@ def monkey_patch_compute_logits(model, vocab_size: int, banned_token_ids: Option
         *args,
         **kwargs,
     ) -> torch.Tensor:
-        nonlocal banned_index
+        nonlocal banned_index, logged_head_dtype
 
         logits = original_compute_logits(*args, **kwargs)
+        if expected_head_dtype is not None:
+            if logits.dtype != expected_head_dtype:
+                raise RuntimeError(f"Qwen4 rollout logits expected {expected_head_dtype}, got {logits.dtype}")
+            if not logged_head_dtype:
+                print(f"[Q4_LM_HEAD] phase=rollout logits={logits.dtype}", flush=True)
+                logged_head_dtype = True
         logits[..., vocab_size:] = float("-inf")
         if banned_index is not None:
             if banned_index.device != logits.device:

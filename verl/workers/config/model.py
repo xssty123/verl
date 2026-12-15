@@ -33,6 +33,22 @@ _AUTO_FUSED_KERNEL_BACKEND = "auto"
 _ASCEND_950_DEVICE_NAMES = ("Ascend910_95", "Ascend950")
 
 
+def qwen4_head_dtype(model_config):
+    """Return the explicitly requested Qwen4 projection dtype, leaving other runs alone."""
+    if getattr(model_config.hf_config, "model_type", None) != "qwen4_moe":
+        return None
+    requested = model_config.override_config.get("head_dtype")
+    if requested not in ("float32", "bfloat16"):
+        return None
+    if model_config.use_fused_kernels:
+        raise ValueError("Qwen4 LM head comparison requires model.use_fused_kernels=False")
+    if getattr(model_config.hf_config, "head_dtype", None) != requested:
+        raise ValueError("Qwen4 head_dtype override did not reach the model config")
+    import torch
+
+    return torch.float32 if requested == "float32" else torch.bfloat16
+
+
 def _is_tilelang_available(vendor_name: str) -> bool:
     """Check whether TileLang (and its Ascend backend on Huawei NPU) is installed without importing it."""
     try:
