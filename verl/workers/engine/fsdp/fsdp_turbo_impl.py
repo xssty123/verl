@@ -98,7 +98,11 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             if self.model_config.use_fused_kernels:
                 raise ValueError("Qwen4 FP32 projection requires model.use_fused_kernels=False")
             head = module.lm_head
-            if not isinstance(head, torch.nn.Linear) or type(head).__name__ not in ("Linear", "Qwen4MoeLMHead") or head.bias is not None:
+            if (
+                not isinstance(head, torch.nn.Linear)
+                or type(head).__name__ not in ("Linear", "Qwen4MoeLMHead")
+                or head.bias is not None
+            ):
                 raise ValueError("The Qwen4 FP32 head requires an unquantized, bias-free Linear")
             # Keep the parameter object, its state-dict key and optimizer state.
             module.lm_head = _Float32LMHead(head.in_features, head.out_features, bias=False, device="meta")
@@ -158,7 +162,11 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         if self._routing is not None:
             phase = "update_actor" if torch.is_grad_enabled() else "old_log_prob"
             if phase not in self._hook_seen:
-                print(f"[Q4_HOOK] rank={self.rank} phase={phase} gates={self._routing.num_fired} logits={output.logits.dtype}", flush=True)
+                print(
+                    f"[Q4_HOOK] rank={self.rank} phase={phase}"
+                    f" gates={self._routing.num_fired} logits={output.logits.dtype}",
+                    flush=True,
+                )
                 self._hook_seen.add(phase)
         return super().prepare_model_outputs(output, output_args, micro_batch, logits_processor_func)
 

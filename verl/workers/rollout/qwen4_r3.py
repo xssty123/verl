@@ -18,7 +18,10 @@ import numpy as np
 
 def supports_qwen4_r3_build(version, hf_config, engine_args_cls):
     """Allow only the pinned AuxOutput implementation below the normal version floor."""
-    if version not in ("0.1.dev26177+g65ada0c40", "0.1.dev1+g65ada0c40.d20261214") or getattr(hf_config, "model_type", None) != "qwen4_moe":
+    if (
+        version not in ("0.1.dev26177+g65ada0c40", "0.1.dev1+g65ada0c40.d20261214")
+        or getattr(hf_config, "model_type", None) != "qwen4_moe"
+    ):
         return False
     from vllm.config.aux_output import AuxOutputConfig
     from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector

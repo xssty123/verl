@@ -1,0 +1,13 @@
+diff --git a/fsdp_turbo/models/qwen/qwen4_moe/modeling_qwen4_moe.py b/fsdp_turbo/models/qwen/qwen4_moe/modeling_qwen4_moe.py
+index f9981b8b1b3844d7e49533531e7406c8914d2b35..b37128a9119a1c7706c9b6f2da951bff24e43c03 100644
+--- a/fsdp_turbo/models/qwen/qwen4_moe/modeling_qwen4_moe.py
++++ b/fsdp_turbo/models/qwen/qwen4_moe/modeling_qwen4_moe.py
+@@ -628,7 +628,7 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
+              else ulysses_gdn_slice_a_log_dt_bias(self, a, group.rank(), num_v))
+
+         if cache is None and self.gdn_implementation == "ascendc":
+-            from fsdp_turbo.ops.gdn import chunk_gdn
++            from q4_chunk_gdn import chunk_gdn_ascendc as chunk_gdn
+
+             if self.num_v_heads != self.num_k_heads:
+                 groups = self.num_v_heads // self.num_k_heads

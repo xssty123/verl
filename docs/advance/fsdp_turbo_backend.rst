@@ -284,3 +284,12 @@ Source of truth
   exports ``PYTHONPATH``).
 * ``.github/workflows/nightly_ascend.yml``: NPU nightly CI workflow (turbo job
   ``nightlyCI_grpo_qwen3_5_2b_fsdp_turbo_vllm_ascend``, scheduled daily).
+
+Qwen4 rollout routing replay
+----------------------------
+
+The Qwen4 experiment uses per-gate forward hooks and the existing veRL
+VeOmni replay controller. Packed inputs, CP=SP=1 and per-token expert IDs
+from vLLM are required. The actor recomputes differentiable weights on the
+selected experts. See ``examples/ascend_extras/grpo_trainer/qwen4_r3/README.md``
+for the image-specific GDN patch, two-sided FP32 projection and launch command.

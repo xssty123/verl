@@ -506,12 +506,16 @@ def fsdp2_load_full_state_dict(model: torch.nn.Module, full_state: dict, device_
 
         def broadcast(self, tensor, *args, **kwargs):
             limit = 128 * 1024 * 1024
-            if tensor.nbytes <= limit or kwargs.get('async_op', False):
+            if tensor.nbytes <= limit or kwargs.get("async_op", False):
                 return dist.broadcast(tensor, *args, **kwargs)
             if not tensor.is_contiguous():
-                raise RuntimeError('Non-contiguous checkpoint tensor')
+                raise RuntimeError("Non-contiguous checkpoint tensor")
             if dist.get_rank() == 0:
-                print(f'[Q4_INIT_CHUNK] shape={tuple(tensor.shape)} dtype={tensor.dtype} bytes={tensor.nbytes} max={limit}', flush=True)
+                print(
+                    f"[Q4_INIT_CHUNK] shape={tuple(tensor.shape)} dtype={tensor.dtype}"
+                    f" bytes={tensor.nbytes} max={limit}",
+                    flush=True,
+                )
             for part in tensor.view(-1).split(limit // tensor.element_size()):
                 dist.broadcast(part, *args, **kwargs)
 
