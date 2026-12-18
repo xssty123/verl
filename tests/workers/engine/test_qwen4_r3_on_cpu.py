@@ -99,6 +99,7 @@ def test_launcher(target, n, tp, monkeypatch):
     from pathlib import Path
 
     from hydra import compose, initialize_config_dir
+
     from verl.utils.misc.config import omega_conf_to_dataclass
 
     for name in ("NDEVICES_PER_NODE", "GEN_TP", "EP_SIZE", "VP_SIZE", "FSDP_SIZE", "NNODES", "PROFILE_STEP"):
@@ -293,6 +294,11 @@ def test_qwen4_replay_rejects_bad_input_and_missed_gates(qwen4_engine):
     )
     with pytest.raises(ValueError, match="absolute input token"):
         engine.prepare_model_inputs(data)
+    data["routed_experts"] = torch.nested.as_nested_tensor(
+        [torch.zeros(n, 39, 8, dtype=torch.int32) for n in (2, 1)], layout=torch.jagged
+    )
+    with pytest.raises(ValueError, match="layer count or top-k"):
+        engine.prepare_model_inputs(data)
     data["routed_experts"] = routes
     data.pop("enable_routing_replay")
     with pytest.raises(RuntimeError, match="Missing enable_routing_replay"):
@@ -315,3 +321,33 @@ def test_qwen4_clears_turbo_routes_on_failure(qwen4_engine, monkeypatch):
     with pytest.raises(RuntimeError, match="test failure"):
         engine.forward_backward_batch(data, None)
     assert not control.is_active
+
+
+def test_qwen4_replay_preserves_streamed_ple_export(qwen4_engine, tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+
+    from verl.workers.engine.fsdp import transformer_impl
+
+    engine, _ = qwen4_engine
+    engine._rollout_weight_quantizer = None
+    engine._uses_fsdp2_cpu_offload_policy = True
+    engine._is_offload_param = False
+    engine.model_config.lora = {}
+    engine.model_config.local_path = str(tmp_path)
+    engine.model_config.hf_config.text_config.split_ngram_parts = 3
+    monkeypatch.setattr(transformer_impl, "get_device_id", lambda: "cpu")
+    monkeypatch.setattr(transformer_impl, "log_gpu_memory_usage", lambda *args, **kwargs: None)
+    layer = engine.module.model.language_model.layers[1]
+    layer.ple = nn.Module()
+    layer.ple.ple_embedding = nn.Module()
+    table = layer.ple.ple_embedding.ngram_embedding = nn.Embedding(7, 2)
+    prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+    parts = {f"{prefix}.shard_{i}.weight": torch.zeros(n, 2, dtype=torch.bfloat16) for i, n in enumerate((3, 3, 1))}
+    save_file(parts, tmp_path / "model.safetensors")
+    for step in (0, 1):
+        with torch.no_grad():
+            table.weight.copy_(torch.arange(14).view(7, 2) + step)
+        weights, _ = engine.get_per_tensor_param()
+        received = [(name, tensor) for name, tensor in weights if name.startswith(prefix)]
+        assert [name for name, _ in received] == list(parts)
+        torch.testing.assert_close(torch.cat([part for _, part in received]), table.weight.bfloat16())

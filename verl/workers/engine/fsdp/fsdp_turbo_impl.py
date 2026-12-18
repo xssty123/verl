@@ -180,6 +180,15 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
         return module
 
+    def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
+        weights, peft_config = super()._get_per_tensor_param(
+            layered_summon=layered_summon, base_sync_done=base_sync_done, **kwargs
+        )
+        export_weights = getattr(getattr(self, "_turbo", None), "export_hf_weights", None)
+        if callable(export_weights) and (peft_config is None or not base_sync_done):
+            weights = export_weights(weights)
+        return weights, peft_config
+
     def _export_weight(self, name, param, device):
         config = self.model_config.hf_config
         if config.model_type == "qwen4_moe" and name.endswith(".ple.ple_embedding.ngram_embedding.weight"):
