@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Qwen4-35B-A3B GRPO with FSDP-Turbo R3 on Ascend. Pass a3 or a5, then optional --dry-run.
-# Tested on A5 with FSDPTurbo fa2310c4, vLLM ebf0f0c0, vLLM-Ascend 0ec97ef2 and Transformers 5.26.0.
+# Requires Turbo #512 with the Qwen4 router adapter. Baseline: vLLM ebf0f0c0, vLLM-Ascend 0ec97ef2, Transformers 5.26.0.
 # AscendC GDN needs fla_npu and the MindSpeed-OPS ad91dee6 Python sources on PYTHONPATH.
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -111,6 +111,8 @@ model_args=(
     actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.fsdp_plan.output_dtype=null
     actor_rollout_ref.actor.fsdp_config.qwen4_ple_sharded_load=True
     '+actor_rollout_ref.actor.fsdp_config.router_replay={_target_:verl.workers.config.EngineRouterReplayConfig,mode:R3}'
+    "+actor_rollout_ref.actor.fsdp_config.turbo_config.rl_accelerate.router_replay_plan.apply_modules=['${layers}.mlp.gate']"
+    +actor_rollout_ref.actor.fsdp_config.turbo_config.rl_accelerate.router_replay_plan.num_experts=256
     actor_rollout_ref.rollout.enable_rollout_routing_replay=True
 )
 if [[ $target == a5 ]]; then
@@ -259,6 +261,6 @@ if (( dry_run )); then
     printf '%s\n' "${args[@]}"
     exit 0
 fi
-echo "Qwen4 Hook R3 $target: FSDP=$FSDP_SIZE EP=$EP_SIZE VP=$VP_SIZE rollout TP=$GEN_TP"
+echo "Qwen4 Turbo R3 $target: FSDP=$FSDP_SIZE EP=$EP_SIZE VP=$VP_SIZE rollout TP=$GEN_TP"
 echo "Log: $log_file"
 python3 -m verl.trainer.main_ppo "${args[@]}" 2>&1 | tee "$log_file"

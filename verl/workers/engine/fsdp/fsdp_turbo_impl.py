@@ -16,6 +16,7 @@ import logging
 
 import torch
 
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.fsdp.models.monkey_patch import supports_packed_cu_seqlens
 from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
 
@@ -52,6 +53,34 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload = (
             self.engine_config.offload_policy or self.engine_config.forward_only
         )
+        rr_cfg = getattr(self.engine_config, "router_replay", None)
+        rr_mode = (
+            rr_cfg.get("mode", "disabled") if hasattr(rr_cfg, "get") else getattr(rr_cfg, "mode", "disabled")
+        ) or "disabled"
+        if self.engine_config.forward_only:
+            rr_mode = "disabled"
+        rl_config = getattr(self.fsdp_turbo_config, "rl_accelerate", None)
+        if rr_mode != "disabled":
+            if rr_mode not in ("R3", "rollout_routing_replay"):
+                raise ValueError(
+                    f"Unsupported fsdp_turbo router_replay.mode: {rr_mode!r}; "
+                    "FSDPTurboEngineWithLMHead only supports 'disabled' or 'R3' ('rollout_routing_replay')."
+                )
+            if rl_config is None:
+                raise RuntimeError("R3 requires FSDPTurbo with rl_accelerate.router_replay_plan")
+            rl_config.router_replay_plan.mode = "rollout_routing_replay"
+            self.fsdp_turbo_config.validate_router_replay_config()
+        elif rl_config is not None and rl_config.router_replay_plan.enabled:
+            if getattr(self.engine_config, "forward_only", False):
+                # Ref workers may inherit the actor's turbo_config with router_replay_plan enabled
+                # while keeping verl router_replay disabled.
+                rl_config.router_replay_plan.mode = "disabled"
+            else:
+                raise ValueError(
+                    "fsdp_config.turbo_config.rl_accelerate.router_replay_plan.mode is enabled, "
+                    "but actor fsdp_config.router_replay.mode is 'disabled'. "
+                    "Set +actor_rollout_ref.actor.fsdp_config.router_replay.mode=R3 so verl passes routed_experts."
+                )
         init_parallel_state(self.fsdp_turbo_config)
         self._parallel_state = get_parallel_state()
         if self._is_cp_enabled():
@@ -95,17 +124,15 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
 
         config = self.model_config.hf_config
-        replay_config = getattr(self.engine_config, "router_replay", None) or {}
-        mode = replay_config.get("mode", "disabled") if hasattr(replay_config, "get") else replay_config.mode
-        replay = mode != "disabled" and not self.engine_config.forward_only
-        if replay:
-            if mode != "R3" or config.model_type != "qwen4_moe" or not self.model_config.use_remove_padding:
-                raise ValueError("FSDP-Turbo gate replay requires Qwen4 MoE with R3 and remove_padding")
-            if self._is_cp_enabled() or self.use_ulysses_sp:
-                raise ValueError("Qwen4 gate replay requires CP=SP=1")
-            plan = getattr(self.fsdp_turbo_config.distributed, "router_replay_plan", None)
-            if getattr(plan, "enabled", False):
-                raise ValueError("Cannot combine Qwen4 gate hooks with native Turbo router replay")
+        rl_config = getattr(self.fsdp_turbo_config, "rl_accelerate", None)
+        self._qwen4_r3 = (
+            config.model_type == "qwen4_moe" and rl_config is not None and rl_config.router_replay_plan.enabled
+        )
+        if self._qwen4_r3:
+            if not self.model_config.use_remove_padding or self._is_cp_enabled() or self.use_ulysses_sp:
+                raise ValueError("Qwen4 R3 requires remove_padding and CP=SP=1")
+            if rl_config.router_replay_plan.num_experts != config.text_config.num_experts:
+                raise ValueError("Qwen4 R3 num_experts must match the checkpoint")
 
         self._fp32_head = config.model_type == "qwen4_moe" and getattr(config, "head_dtype", None) == "float32"
         if self._fp32_head:
@@ -125,12 +152,12 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self.fsdp_turbo_config.distributed.fsdp_plan.output_dtype = None
 
         full_state = module.state_dict()
-        module = FSDPTurbo(self.fsdp_turbo_config, module).model
-        self._routing = None
-        if replay:
-            from .qwen4_routing import Qwen4Routing
-
-            self._routing = Qwen4Routing(module)
+        self._turbo = FSDPTurbo(self.fsdp_turbo_config, module)
+        module = self._turbo.model
+        if self._qwen4_r3:
+            controller = self._turbo.router_replay_controller
+            if controller is None or controller.num_moe_layers != config.text_config.num_hidden_layers:
+                raise ValueError("Qwen4 R3 requires one gate per decoder layer")
             self._logged_phases = set()
         self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
             module
@@ -170,29 +197,86 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         try:
             return super().forward_backward_batch(data, loss_function, forward_only)
         finally:
-            # FSDP runs backward before advancing to the next micro-batch.
-            if self._routing is not None:
-                self._routing.clear()
+            controller = getattr(self._turbo, "router_replay_controller", None)
+            if controller is not None:
+                controller.clear()
 
     def prepare_model_inputs(self, micro_batch):
-        inputs, output_args = super().prepare_model_inputs(micro_batch)
-        if self._routing is not None:
-            self._routing.prepare(micro_batch, output_args["pad_size"])
-        return inputs, output_args
+        model_inputs, output_args = super().prepare_model_inputs(micro_batch)
+        replay = tu.get_non_tensor_data(micro_batch, "enable_routing_replay", default=None)
+        if getattr(self, "_qwen4_r3", False) and replay is None:
+            raise RuntimeError("Missing enable_routing_replay flag for Qwen4 R3")
+        if not replay:
+            return model_inputs, output_args
+
+        routes = micro_batch.get("routed_experts")
+        if routes is None:
+            raise ValueError(
+                "Rollout routing replay requires routed_experts from rollout.enable_rollout_routing_replay=True"
+            )
+        if routes.dtype not in (torch.uint8, torch.int16, torch.int32, torch.int64):
+            raise ValueError("Rollout routing replay requires integer expert IDs")
+        input_ids = micro_batch["input_ids"]
+        if routes.is_nested:
+            if (
+                routes.ndim != 4
+                or not input_ids.is_nested
+                or not torch.equal(routes.offsets().to(input_ids.offsets().device), input_ids.offsets())
+            ):
+                raise ValueError(
+                    "Rollout routing replay requires routed_experts aligned with the absolute input token positions"
+                )
+        elif routes.ndim < 3:
+            raise ValueError(
+                "Rollout routing replay requires routed_experts with at least 3 dimensions (..., num_layers, top_k)"
+            )
+
+        packed_tokens = model_inputs["input_ids"]
+        targets = (routes.values() if routes.is_nested else routes.reshape(-1, *routes.shape[-2:])).to(
+            device=packed_tokens.device, dtype=torch.int32
+        )
+        pad_size = int(output_args.get("pad_size", 0))
+        if pad_size:
+            targets = torch.cat((targets, targets.new_full((pad_size, *targets.shape[1:]), -1)), dim=0)
+        # Non-VLM CP already sliced input_ids; VLM slices post-embedding inside FSDPTurbo.
+        if self.use_ulysses_sp and packed_tokens.shape[1] != targets.shape[0]:
+            cp_size = self.ulysses_sequence_parallel_size
+            if targets.shape[0] % cp_size != 0:
+                raise ValueError(
+                    f"Rollout routing replay routes length ({targets.shape[0]}) is not divisible by "
+                    f"CP/SP size ({cp_size})."
+                )
+            if getattr(self, "ulysses_parallel_group", None) is not None:
+                cp_rank = torch.distributed.get_rank(self.ulysses_parallel_group)
+            else:
+                cp_rank = self._parallel_state.get_cp_rank()
+            chunk = targets.shape[0] // cp_size
+            targets = targets.narrow(0, cp_rank * chunk, chunk).contiguous()
+        if packed_tokens.shape[1] != targets.shape[0]:
+            raise ValueError(
+                f"Rollout routing replay routes length ({targets.shape[0]}) does not match "
+                f"packed input_ids length ({packed_tokens.shape[1]})."
+            )
+        if getattr(self, "_qwen4_r3", False):
+            text = self.model_config.hf_config.text_config
+            if targets.shape[1:] != (text.num_hidden_layers, text.num_experts_per_tok):
+                raise ValueError("Qwen4 R3 layer count or top-k does not match the checkpoint")
+            output_args["replay_start"] = self._turbo.router_replay_controller.resolve_count
+        model_inputs["routed_experts"] = targets.unsqueeze(0)
+        return model_inputs, output_args
 
     def prepare_model_outputs(self, output, output_args, micro_batch, logits_processor_func):
         if self._fp32_head and output.logits.dtype != torch.float32:
             raise RuntimeError("Qwen4 FP32 projection did not return FP32 logits")
-        if self._routing is not None:
-            self._routing.validate_replay()
+        if "replay_start" in output_args:
+            controller = self._turbo.router_replay_controller
+            resolved = controller.resolve_count - output_args.pop("replay_start")
+            if not controller.is_active or resolved != controller.num_moe_layers:
+                raise RuntimeError(f"Qwen4 R3 replayed {resolved} of {controller.num_moe_layers} gates")
             phase = "update_actor" if torch.is_grad_enabled() else "old_log_prob"
             if phase not in self._logged_phases:
                 logger.info(
-                    "[Q4_HOOK] rank=%s phase=%s gates=%s logits=%s",
-                    self.rank,
-                    phase,
-                    self._routing.layer_count,
-                    output.logits.dtype,
+                    "[Q4_R3] rank=%s phase=%s gates=%s logits=%s", self.rank, phase, resolved, output.logits.dtype
                 )
                 self._logged_phases.add(phase)
         return super().prepare_model_outputs(output, output_args, micro_batch, logits_processor_func)
@@ -267,16 +351,25 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         grad_norm_value = clip_grad_norm(model=self.module, max_norm=self.optimizer_config.clip_grad)
         grad_norm = torch.tensor(grad_norm_value, device=next(self.module.parameters()).device, dtype=torch.float32)
 
-        if scaler is not None:
-            # scaler handles inf/nan skipping internally via _check_inf_per_device.
-            scaler.step(self.optimizer)
-            scaler.update()
-        else:
-            # if grad_norm is not finite, skip the update
-            if not torch.isfinite(grad_norm):
-                print(f"WARN: grad_norm is not finite: {grad_norm}")
-                self.optimizer.zero_grad()
+        try:
+            if scaler is not None:
+                # scaler handles inf/nan skipping internally via _check_inf_per_device.
+                scaler.step(self.optimizer)
+                scaler.update()
             else:
-                self.optimizer.step()
+                # if grad_norm is not finite, skip the update
+                if not torch.isfinite(grad_norm):
+                    print(f"WARN: grad_norm is not finite: {grad_norm}")
+                    self.optimizer.zero_grad()
+                else:
+                    self.optimizer.step()
+        finally:
+            if getattr(self, "_turbo", None) is not None:
+                self._turbo.on_step_end()
 
         return grad_norm.item()
+
+    def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True):
+        if device == "cpu" and getattr(self, "_turbo", None) is not None:
+            self._turbo.on_step_end()
+        return super().to(device=device, model=model, optimizer=optimizer, grad=grad)

@@ -17,9 +17,7 @@ import numpy as np
 import pytest
 import torch
 from torch import nn
-from torch.utils.checkpoint import checkpoint
 
-from verl.workers.engine.fsdp.qwen4_routing import Qwen4Routing
 from verl.workers.rollout.qwen4_r3 import supports_qwen4_r3_build, validate_qwen4_routes
 
 
@@ -55,60 +53,6 @@ def test_active_routing_rows():
             validate_qwen4_routes(bad, config, prompt, 3)
 
 
-class Gate(nn.Module):
-    norm_topk_prob = True
-
-    def forward(self, logits):
-        probs = logits.float().softmax(-1)
-        weights, ids = probs.topk(2)
-        return logits, weights.to(logits.dtype), ids
-
-
-def router(gates):
-    layers = [SimpleNamespace(mlp=SimpleNamespace(gate=g)) for g in gates]
-    model = SimpleNamespace(
-        model=SimpleNamespace(language_model=SimpleNamespace(layers=layers)),
-        config=SimpleNamespace(text_config=SimpleNamespace(num_experts_per_tok=2)),
-    )
-    return Qwen4Routing(model)
-
-
-@pytest.mark.parametrize("normalize", [True, False])
-def test_replay_and_reverse_order_recompute(normalize):
-    gates = [Gate(), Gate()]
-    ctl = router(gates)
-    for first in (2, 1):
-        ids = torch.nested.nested_tensor([torch.arange(1)], layout=torch.jagged)
-        targets = torch.tensor([[[first, 3], [1, 2]]], dtype=torch.int16)
-        ctl.prepare({"input_ids": ids, "routed_experts": targets}, pad_size=1)
-        x = torch.tensor([[200.0, 2, 1, 0], [1.0, 2, 3, 4]], requires_grad=True)
-        actual, expected = [], []
-        for i, gate in enumerate(gates):
-            gate.norm_topk_prob = normalize
-            _, weights, chosen = checkpoint(gate, x, use_reentrant=True)
-            want = torch.cat([targets[:, i].long(), torch.tensor([[3, 2]])])
-            assert torch.equal(chosen, want)
-            ref = x.gather(-1, want).softmax(-1) if normalize else x.softmax(-1).gather(-1, want)
-            torch.testing.assert_close(weights, ref)
-            actual.append(weights[:, 0].sum())
-            expected.append(ref[:, 0].sum())
-        ctl.validate_replay()
-        (want_grad,) = torch.autograd.grad(sum(expected), x)
-        sum(actual).backward()
-        torch.testing.assert_close(x.grad, want_grad)
-    ctl.clear()
-
-
-def test_reject_missing_or_wrong_routes():
-    ctl = router([Gate()])
-    with pytest.raises(RuntimeError, match="Missing rollout routes"):
-        ctl.prepare({}, pad_size=0)
-    ids = torch.nested.nested_tensor([torch.arange(1)], layout=torch.jagged)
-    with pytest.raises(ValueError, match="expected"):
-        ctl.prepare({"input_ids": ids, "routed_experts": torch.zeros(2, 1, 2)}, 0)
-    ctl.clear()
-
-
 def test_fp32_head_reuses_weight_and_supports_chunk_loss():
     from verl.workers.engine.fsdp.fsdp_turbo_impl import _Float32LMHead
 
@@ -138,50 +82,6 @@ def test_qwen4_vl_expanded_prompt_roundtrip():
         assert request[:2] + [248056] * count + request[3:] == actor
 
 
-def test_absolute_slots_missing_gate_and_cleanup():
-    gates = [Gate(), Gate()]
-    ctl = router(gates)
-    ids = torch.nested.nested_tensor([torch.arange(1)], layout=torch.jagged)
-    logits = torch.tensor([[5.0, 3.0, 2.0, 1.0]])
-    ctl.prepare({"input_ids": ids, "routed_experts": torch.tensor([[[2, 1], [1, 3]]])}, 0)
-    assert gates[1](logits)[2].tolist() == [[1, 3]]
-    with pytest.raises(RuntimeError, match="missed"):
-        ctl.validate_replay()
-    assert gates[0](logits)[2].tolist() == [[2, 1]]
-    ctl.validate_replay()
-    ctl.clear()
-    assert gates[0](logits)[2].tolist() == [[0, 1]]
-
-
-def test_reject_offset_mismatch_even_with_same_token_count():
-    ctl = router([Gate()])
-    ids = torch.nested.nested_tensor([torch.arange(1), torch.arange(2)], layout=torch.jagged)
-    routes = torch.nested.nested_tensor([torch.ones(n, 1, 2, dtype=torch.int16) for n in (2, 1)], layout=torch.jagged)
-    with pytest.raises(ValueError, match="offsets"):
-        ctl.prepare({"input_ids": ids, "routed_experts": routes}, 0)
-
-
-def test_engine_clears_routes_on_failure(monkeypatch):
-    from verl.workers.engine.fsdp.fsdp_turbo_impl import FSDPTurboEngineWithLMHead
-    from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
-
-    gate = Gate()
-    engine = object.__new__(FSDPTurboEngineWithLMHead)
-    engine._routing = router([gate])
-    logits = torch.tensor([[5.0, 3.0, 2.0, 1.0]])
-
-    def fail(self, data, loss_function, forward_only):
-        self._routing.prepare(data, 0)
-        assert gate(logits)[2].tolist() == [[2, 3]]
-        raise RuntimeError("test failure")
-
-    monkeypatch.setattr(FSDPEngineWithLMHead, "forward_backward_batch", fail)
-    ids = torch.nested.nested_tensor([torch.arange(1)], layout=torch.jagged)
-    with pytest.raises(RuntimeError, match="test failure"):
-        engine.forward_backward_batch({"input_ids": ids, "routed_experts": torch.tensor([[[2, 3]]])}, None)
-    assert gate(logits)[2].tolist() == [[0, 1]]
-
-
 def test_fp32_rollout_dtype_and_mask():
     from verl.workers.rollout.vllm.patch.model_patch import monkey_patch_compute_logits
 
@@ -199,7 +99,7 @@ def test_launcher(target, n, tp, monkeypatch):
     from pathlib import Path
 
     from hydra import compose, initialize_config_dir
-    from hydra.utils import instantiate
+    from verl.utils.misc.config import omega_conf_to_dataclass
 
     for name in ("NDEVICES_PER_NODE", "GEN_TP", "EP_SIZE", "VP_SIZE", "FSDP_SIZE", "NNODES", "PROFILE_STEP"):
         monkeypatch.delenv(name, raising=False)
@@ -210,9 +110,9 @@ def test_launcher(target, n, tp, monkeypatch):
     with initialize_config_dir(config_dir=str(root / "verl/trainer/config"), version_base=None):
         cfg = compose(config_name="ppo_trainer", overrides=args)
         ar = cfg.actor_rollout_ref
-        fsdp = instantiate(ar.actor.fsdp_config)
+        fsdp = omega_conf_to_dataclass(ar.actor.fsdp_config)
         assert ar.actor.strategy == "fsdp_turbo" and fsdp.router_replay.mode == "R3"
-        assert instantiate(ar.ref.fsdp_config).router_replay.mode == "disabled"
+        assert omega_conf_to_dataclass(ar.ref.fsdp_config).router_replay.mode == "disabled"
         assert ar.rollout.enable_rollout_routing_replay and ar.rollout.enable_prefix_caching
         assert ar.rollout.tensor_model_parallel_size == tp
         assert ar.model.override_config.head_dtype == ar.rollout.engine_kwargs.vllm.hf_overrides.head_dtype == "float32"
@@ -229,6 +129,9 @@ def test_launcher(target, n, tp, monkeypatch):
             == n
         )
         assert "router_replay_plan" not in dist
+        plan = fsdp.turbo_config["rl_accelerate"]["router_replay_plan"]
+        assert plan == {"apply_modules": ["model.language_model.layers.{*}.mlp.gate"], "num_experts": 256}
+        assert "rl_accelerate" not in ar.ref.fsdp_config.turbo_config
 
 
 def test_relative_launcher_profile_and_trust(monkeypatch):
@@ -252,47 +155,6 @@ def test_relative_launcher_profile_and_trust(monkeypatch):
     assert dry_run("global_profiler.save_path=/tmp/cli-profile") == "/tmp/cli-profile"
 
 
-@pytest.mark.parametrize("mode,ref,expected", [("R3", False, True), ("disabled", False, False), ("R3", True, False)])
-def test_engine_hook_scope_and_fp32(monkeypatch, mode, ref, expected):
-    import sys
-
-    from verl.workers.engine.fsdp import fsdp_turbo_impl as turbo
-
-    monkeypatch.setitem(
-        sys.modules,
-        "fsdp_turbo.fsdp_turbo",
-        SimpleNamespace(FSDPTurbo=lambda config, module: SimpleNamespace(model=module)),
-    )
-    monkeypatch.setattr(turbo, "fsdp2_load_full_state_dict", lambda *args: None)
-    engine = object.__new__(turbo.FSDPTurboEngineWithLMHead)
-    engine.engine_config = SimpleNamespace(router_replay={"mode": mode}, forward_only=ref, offload_policy=False)
-    hf = SimpleNamespace(
-        model_type="qwen4_moe", head_dtype="float32", text_config=SimpleNamespace(num_experts_per_tok=2)
-    )
-    engine.model_config = SimpleNamespace(hf_config=hf, use_fused_kernels=False, use_remove_padding=True)
-    engine.fsdp_turbo_config = SimpleNamespace(
-        distributed=SimpleNamespace(fsdp_plan=SimpleNamespace(output_dtype="bf16"))
-    )
-    engine._parallel_state = SimpleNamespace(get_cp_group_size=lambda: 1)
-    engine.use_ulysses_sp = False
-    gate = Gate()
-    model = nn.Module()
-    model.config = hf
-    model.model = SimpleNamespace(
-        language_model=SimpleNamespace(layers=[SimpleNamespace(mlp=SimpleNamespace(gate=gate))])
-    )
-    model.lm_head = nn.Linear(4, 6, bias=False, dtype=torch.bfloat16)
-    weight = model.lm_head.weight
-    engine._build_fsdp_module(model)
-    assert model.lm_head.weight is weight and engine.fsdp_turbo_config.distributed.fsdp_plan.output_dtype is None
-    assert (engine._routing is not None) == expected
-    assert len(gate._forward_hooks) == int(expected)
-    if expected:
-        engine.fsdp_turbo_config.distributed.router_replay_plan = SimpleNamespace(enabled=True)
-        with pytest.raises(ValueError, match="native"):
-            engine._build_fsdp_module(model)
-
-
 def test_qwen4_processor_receives_ids_without_decode():
     from verl.utils.tokenizer import build_multimodal_processor_inputs
 
@@ -301,3 +163,155 @@ def test_qwen4_processor_receives_ids_without_decode():
     assert result["input_ids"] == ids and "text" not in result
     legacy = build_multimodal_processor_inputs(lambda **kw: kw, text=["abc"])
     assert legacy["text"] == ["abc"] and "input_ids" not in legacy
+
+
+@pytest.fixture
+def qwen4_engine(monkeypatch):
+    """Run actual Turbo replay without creating a process group or sharding model weights."""
+    from tensordict import TensorDict
+
+    from verl.utils.tensor import tensordict_utils as tu
+    from verl.workers.engine.fsdp import fsdp_turbo_impl as backend
+
+    turbo = pytest.importorskip("fsdp_turbo.fsdp_turbo")
+    parallel = pytest.importorskip("fsdp_turbo.distributed.parallel_state")
+    device = pytest.importorskip("fsdp_turbo.utils.device")
+    pytest.importorskip("transformers.models.qwen4_moe")
+    from fsdp_turbo.models.qwen.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextTopKRouter
+
+    state = SimpleNamespace(get_cp_group_size=lambda: 1)
+    monkeypatch.setattr(device, "set_accelerator_compatible", lambda: None)
+    monkeypatch.setattr(parallel, "init_parallel_state", lambda config: None)
+    monkeypatch.setattr(parallel, "get_parallel_state", lambda: state)
+    monkeypatch.setattr(backend, "fsdp2_load_full_state_dict", lambda *args: None)
+
+    class LocalTurbo(turbo.FSDPTurbo):
+        def __init__(self, config, model):
+            nn.Module.__init__(self)
+            self.config, self.model, self.parallel_state = config, model, state
+            self.router_replay_controller = self.swap_manager = None
+            self.apply_router_replay_modules()
+
+    monkeypatch.setattr(turbo, "FSDPTurbo", LocalTurbo)
+    text = SimpleNamespace(
+        num_experts=256, num_experts_per_tok=8, num_hidden_layers=40, hidden_size=2, norm_topk_prob=True
+    )
+
+    class Gates(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.language_model = nn.Module()
+            self.model.language_model.layers = nn.ModuleList(nn.Module() for _ in range(text.num_hidden_layers))
+            for layer in self.model.language_model.layers:
+                layer.mlp = nn.Module()
+                layer.mlp.gate = Qwen4MoeTextTopKRouter(text)
+            self.lm_head = nn.Linear(2, 4, bias=False, dtype=torch.bfloat16)
+
+        def forward(self, input_ids, **kwargs):
+            assert "routed_experts" not in kwargs
+            hidden = torch.ones(input_ids.numel(), text.hidden_size)
+            return [layer.mlp.gate(hidden)[2] for layer in self.model.language_model.layers]
+
+    engine = object.__new__(backend.FSDPTurboEngineWithLMHead)
+    plan = {"apply_modules": ["model.language_model.layers.{*}.mlp.gate"], "num_experts": 256}
+    engine.engine_config = SimpleNamespace(
+        turbo_config={"rl_accelerate": {"router_replay_plan": plan}},
+        offload_policy=False,
+        forward_only=False,
+        router_replay={"mode": "R3"},
+    )
+    hf = SimpleNamespace(model_type="qwen4_moe", head_dtype="float32", text_config=text)
+    engine.model_config = SimpleNamespace(hf_config=hf, use_fused_kernels=False, use_remove_padding=True)
+    engine.use_ulysses_sp = False
+    engine.ulysses_sequence_parallel_size = 1
+    engine.pad_to_length = True
+    engine.pad_to_length_bucket = 4
+    engine.mode = "train"
+    engine.rank = 0
+    engine._init_turbo_config()
+    model = Gates()
+    weight = model.lm_head.weight
+    engine.module = engine._build_fsdp_module(model)
+    assert model.lm_head.weight is weight
+    assert engine.fsdp_turbo_config.distributed.fsdp_plan.output_dtype is None
+    assert engine._turbo.model is model
+
+    def nested(rows):
+        return torch.nested.as_nested_tensor(rows, layout=torch.jagged)
+
+    ids = nested([torch.arange(2), torch.arange(1)])
+    rows = torch.arange(40 * 8).reshape(40, 8).remainder(256).to(torch.uint8)
+    routes = nested([torch.stack([rows, torch.zeros_like(rows)]), rows.flip(0).unsqueeze(0)])
+    data = TensorDict({"input_ids": ids, "position_ids": ids, "routed_experts": routes}, batch_size=[2])
+    tu.assign_non_tensor(data, use_remove_padding=True, temperature=1.0, enable_routing_replay=True)
+    return engine, data
+
+
+def test_qwen4_packed_turbo_replay(qwen4_engine, monkeypatch):
+    from verl.utils.tensor import tensordict_utils as tu
+    from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
+
+    engine, data = qwen4_engine
+    monkeypatch.setattr(FSDPEngineWithLMHead, "prepare_model_outputs", lambda *args: None)
+    control = engine._turbo.router_replay_controller
+    assert control.num_moe_layers == 40
+    native = torch.stack(engine.module(torch.arange(4)), dim=1)
+    output = SimpleNamespace(logits=torch.ones(1))
+    for grad in (False, True):
+        with torch.set_grad_enabled(grad):
+            inputs, args = engine.prepare_model_inputs(data)
+            assert inputs["routed_experts"].shape == (1, 4, 40, 8)
+            assert (inputs["routed_experts"][0, -1] == -1).all()
+            chosen = torch.stack(engine.module(**inputs), dim=1)
+            expected = data["routed_experts"].values().long()
+            torch.testing.assert_close(chosen[[0, 2]], expected[[0, 2]])
+            torch.testing.assert_close(chosen[[1, 3]], native[[1, 3]])
+            engine.prepare_model_outputs(output, args, data, None)
+    assert control.resolve_count == 80
+    assert engine._logged_phases == {"old_log_prob", "update_actor"}
+    tu.assign_non_tensor(data, enable_routing_replay=False)
+    inputs, _ = engine.prepare_model_inputs(data)
+    assert "routed_experts" not in inputs
+    torch.testing.assert_close(torch.stack(engine.module(**inputs), dim=1), native)
+    assert not control.is_active
+
+
+def test_qwen4_replay_rejects_bad_input_and_missed_gates(qwen4_engine):
+    engine, data = qwen4_engine
+    _, args = engine.prepare_model_inputs(data)
+    with pytest.raises(RuntimeError, match="replayed 0 of 40"):
+        engine.prepare_model_outputs(SimpleNamespace(logits=torch.ones(1)), args, data, None)
+    routes = data.pop("routed_experts")
+    with pytest.raises(ValueError, match="requires routed_experts"):
+        engine.prepare_model_inputs(data)
+    data["routed_experts"] = routes.float()
+    with pytest.raises(ValueError, match="integer"):
+        engine.prepare_model_inputs(data)
+    data["routed_experts"] = torch.nested.as_nested_tensor(
+        [torch.zeros(n, 40, 8, dtype=torch.int32) for n in (1, 2)], layout=torch.jagged
+    )
+    with pytest.raises(ValueError, match="absolute input token"):
+        engine.prepare_model_inputs(data)
+    data["routed_experts"] = routes
+    data.pop("enable_routing_replay")
+    with pytest.raises(RuntimeError, match="Missing enable_routing_replay"):
+        engine.prepare_model_inputs(data)
+
+
+def test_qwen4_clears_turbo_routes_on_failure(qwen4_engine, monkeypatch):
+    from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
+
+    engine, data = qwen4_engine
+    control = engine._turbo.router_replay_controller
+
+    def fail(self, data, loss_function, forward_only):
+        inputs, _ = self.prepare_model_inputs(data)
+        self.module(**inputs)
+        assert control.is_active
+        raise RuntimeError("test failure")
+
+    monkeypatch.setattr(FSDPEngineWithLMHead, "forward_backward_batch", fail)
+    with pytest.raises(RuntimeError, match="test failure"):
+        engine.forward_backward_batch(data, None)
+    assert not control.is_active
