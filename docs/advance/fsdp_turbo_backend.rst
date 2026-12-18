@@ -300,3 +300,30 @@ Qwen3.5 VLM models), then enable rollout capture and replay in verl:
    +actor_rollout_ref.actor.fsdp_config.router_replay.mode=R3
    +actor_rollout_ref.actor.fsdp_config.turbo_config.rl_accelerate.router_replay_plan.apply_modules='["model.layers.{*}.mlp.gate"]'
    +actor_rollout_ref.actor.fsdp_config.turbo_config.rl_accelerate.router_replay_plan.num_experts=128
+
+Qwen4 MoE on Ascend
+-------------------
+
+Use ``bash examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh a5 --dry-run``
+to inspect the configuration without starting training. The example also
+supports ``a3``. Review the checkpoint code before enabling remote code.
+
+The tested stack uses Transformers 5.26.0 and a vLLM build that returns
+expert IDs. Set the actor's ``fsdp_config.router_replay.mode=R3`` and enable
+rollout replay as above. The backend sets the Turbo replay mode. For Qwen4,
+use ``model.language_model.layers.{*}.mlp.gate`` and the checkpoint's expert
+count. Use packed inputs, CP=SP=1 and top-k of at least two. Both sides use
+FP32 logits. The reference model keeps its native routing.
+
+For non-LoRA Qwen4 MoE, the example sets ``fsdp_config.qwen4_ple_sharded_load=true``
+and row-shards ``model.language_model.layers.{*}.ple.ple_embedding.ngram_embedding``
+for both the actor and the optional reference model. This does not enable KL.
+All workers must see the same safetensors checkpoint. Rank zero loads the
+ordinary weights while PLE stays on meta. Once VP shards exist, each rank
+reads its own rows. Workers check table order and headers before entering
+the first VP collective and propagate failures before loading the next table.
+
+Turbo's VP APIs load and export one row-sharded dimension. For rollout and
+HF export, the actor streams live BF16 parts in ``split_ngram_parts`` order
+before gathering ordinary parameters. The generic HF export hook receives
+the resulting stream. A dense direct weight retains its name and dtype.

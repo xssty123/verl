@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 
 from verl.utils.tensor import tensordict_utils as tu
@@ -21,9 +23,25 @@ from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
 from ..base import EngineRegistry
 from .transformer_impl import FSDPEngineWithLMHead
 
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+
+
+class _Float32LMHead(torch.nn.Linear):
+    """Project the same BF16 parameters as vLLM without rounding the logits to BF16."""
+
+    def forward(self, hidden_states, loss_function=None, labels=None):
+        if loss_function is not None:
+            return loss_function(hidden_states, self.weight, self.bias, labels)
+        with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+            return torch.nn.functional.linear(hidden_states.float(), self.weight.float())
+
 
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
 class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+    _qwen4_r3 = False
+    _fp32_head = False
+
     def _init_device_mesh(self):
         super()._init_device_mesh()
         self._init_turbo_config()
@@ -75,6 +93,16 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         if self._is_cp_enabled():
             self._process_cp_config()
 
+    def _init_language_model(self, model_cls, torch_dtype):
+        config = self.model_config.hf_config
+        if getattr(self.engine_config, "qwen4_ple_sharded_load", False):
+            if config.model_type != "qwen4_moe" or self._is_lora:
+                raise ValueError("qwen4_ple_sharded_load requires a non-LoRA qwen4_moe model")
+            from .qwen4_ple import init_ple_model
+
+            return init_ple_model(model_cls, config, self.model_config.local_path, torch_dtype)
+        return super()._init_language_model(model_cls, torch_dtype)
+
     def _build_module(self):
         from fsdp_turbo.models.utils import get_model_by_name
         from fsdp_turbo.utils.model import set_fused_overrides
@@ -101,9 +129,46 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _build_fsdp_module(self, module):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
 
+        config = getattr(module, "config", None)
+        is_qwen4 = getattr(config, "model_type", None) == "qwen4_moe"
+        self._qwen4_r3 = is_qwen4 and self.fsdp_turbo_config.rl_accelerate.router_replay_plan.enabled
+        if self._qwen4_r3:
+            plan = self.fsdp_turbo_config.rl_accelerate.router_replay_plan
+            if not self.model_config.use_remove_padding or self._is_cp_enabled() or self.use_ulysses_sp:
+                raise ValueError("Qwen4 R3 requires remove_padding and CP=SP=1")
+            if plan.num_experts != config.text_config.num_experts:
+                raise ValueError("Qwen4 R3 num_experts must match the checkpoint")
+            if config.text_config.num_experts_per_tok < 2:
+                raise ValueError("Qwen4 R3 requires top_k >= 2 to recognize zero-filled rows")
+            gates = [layer.mlp.gate for layer in module.model.language_model.layers]
+            if len(set(gates)) != config.text_config.num_hidden_layers:
+                raise ValueError("Qwen4 R3 requires a distinct gate per decoder layer")
+
+        self._fp32_head = is_qwen4 and getattr(config, "head_dtype", None) == "float32"
+        if self._fp32_head:
+            if self.model_config.use_fused_kernels:
+                raise ValueError("Qwen4 FP32 projection requires model.use_fused_kernels=False")
+            head = module.lm_head
+            if (
+                not isinstance(head, torch.nn.Linear)
+                or type(head).__name__ not in ("Linear", "Qwen4MoeLMHead")
+                or head.bias is not None
+            ):
+                raise ValueError("The Qwen4 FP32 head requires an unquantized, bias-free Linear")
+            # Keep the parameter object, its state-dict key and optimizer state.
+            module.lm_head = _Float32LMHead(head.in_features, head.out_features, bias=False, device="meta")
+            module.lm_head.weight = head.weight
+            # FSDP wraps both the head and the root; preserve native output dtypes.
+            self.fsdp_turbo_config.distributed.fsdp_plan.output_dtype = None
+
         full_state = module.state_dict()
         self._turbo = FSDPTurbo(self.fsdp_turbo_config, module)
         module = self._turbo.model
+        if self._qwen4_r3:
+            controller = self._turbo.router_replay_controller
+            if controller is None or controller.num_moe_layers != config.text_config.num_hidden_layers:
+                raise ValueError("Qwen4 R3 requires one gate per decoder layer")
+            self._logged_phases = set()
         self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
             module
         )
@@ -113,9 +178,43 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self._is_offload_optimizer = False
             offload_policy = True
             self._uses_fsdp2_cpu_offload_policy = True
-        fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
+        if getattr(self.engine_config, "qwen4_ple_sharded_load", False):
+            from functools import partial
 
+            from .qwen4_ple import load_state_dict_with_sharded_ple, materialize_ple_shards, restore_ple_device
+
+            materialize_ple_shards(module)
+            loader = partial(
+                load_state_dict_with_sharded_ple,
+                model_dir=self.model_config.local_path,
+                expected_parts=config.text_config.split_ngram_parts,
+            )
+
+            fsdp2_load_full_state_dict(module, full_state, None, offload_policy, state_dict_loader=loader)
+            if offload_policy:
+                restore_ple_device(module)
+        else:
+            fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
         return module
+
+    def _export_weight(self, name, param, device):
+        config = self.model_config.hf_config
+        if config.model_type == "qwen4_moe" and name.endswith(".ple.ple_embedding.ngram_embedding.weight"):
+            from .qwen4_ple import iter_ple_shards
+
+            expected = getattr(getattr(config, "text_config", config), "split_ngram_parts", None)
+            yield from iter_ple_shards(name, param, self.model_config.local_path, expected, device)
+            return
+        yield from super()._export_weight(name, param, device)
+
+    def forward_backward_batch(self, data, loss_function, forward_only=False):
+        try:
+            return super().forward_backward_batch(data, loss_function, forward_only)
+        except Exception:
+            # A failed forward will not reach Turbo's optimizer-step cleanup.
+            if self._qwen4_r3:
+                self._turbo.router_replay_controller.clear()
+            raise
 
     def prepare_model_inputs(self, micro_batch):
         model_inputs, output_args = super().prepare_model_inputs(micro_batch)
@@ -127,6 +226,13 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             raise ValueError(
                 "Rollout routing replay requires routed_experts from rollout.enable_rollout_routing_replay=True"
             )
+        if self._qwen4_r3:
+            text = self.model_config.hf_config.text_config
+            if routes.dtype not in (torch.uint8, torch.int16, torch.int32, torch.int64):
+                raise ValueError("Qwen4 R3 requires integer expert IDs")
+            if routes.shape[-2:] != (text.num_hidden_layers, text.num_experts_per_tok):
+                raise ValueError("Qwen4 R3 layer count or top-k does not match the checkpoint")
+            output_args["replay_start"] = self._turbo.router_replay_controller.resolve_count
         input_ids = micro_batch["input_ids"]
         if routes.is_nested:
             if (
@@ -170,6 +276,22 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             )
         model_inputs["routed_experts"] = targets.unsqueeze(0)
         return model_inputs, output_args
+
+    def prepare_model_outputs(self, output, output_args, micro_batch, logits_processor_func):
+        if self._fp32_head and output.logits.dtype != torch.float32:
+            raise RuntimeError("Qwen4 FP32 projection did not return FP32 logits")
+        if "replay_start" in output_args:
+            controller = self._turbo.router_replay_controller
+            resolved = controller.resolve_count - output_args.pop("replay_start")
+            if not controller.is_active or resolved != controller.num_moe_layers:
+                raise RuntimeError(f"Qwen4 R3 replayed {resolved} of {controller.num_moe_layers} gates")
+            phase = "update_actor" if torch.is_grad_enabled() else "old_log_prob"
+            if phase not in self._logged_phases:
+                logger.info(
+                    "[Q4_R3] rank=%s phase=%s gates=%s logits=%s", self.rank, phase, resolved, output.logits.dtype
+                )
+                self._logged_phases.add(phase)
+        return super().prepare_model_outputs(output, output_args, micro_batch, logits_processor_func)
 
     def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
         weights, peft_config = super()._get_per_tensor_param(
