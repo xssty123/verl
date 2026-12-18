@@ -91,10 +91,9 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         if getattr(self.engine_config, "qwen4_ple_sharded_load", False):
             if config.model_type != "qwen4_moe" or self._is_lora:
                 raise ValueError("qwen4_ple_sharded_load requires a non-LoRA qwen4_moe model")
-            if self.rank != 0:
-                # Only rank zero needs the complete CPU table for the initial broadcast.
-                with torch.device("meta"):
-                    return model_cls._from_config(config, dtype=torch_dtype).eval()
+            from .qwen4_ple import init_ple_model
+
+            return init_ple_model(model_cls, config, self.model_config.local_path, torch_dtype)
         return super()._init_language_model(model_cls, torch_dtype)
 
     def _build_module(self):
@@ -169,11 +168,18 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             offload_policy = True
             self._uses_fsdp2_cpu_offload_policy = True
         if getattr(self.engine_config, "qwen4_ple_sharded_load", False):
-            from .qwen4_ple import load_state_dict_with_sharded_ple, restore_ple_device
+            from functools import partial
 
-            fsdp2_load_full_state_dict(
-                module, full_state, None, offload_policy, state_dict_loader=load_state_dict_with_sharded_ple
+            from .qwen4_ple import load_state_dict_with_sharded_ple, materialize_ple_shards, restore_ple_device
+
+            materialize_ple_shards(module)
+            loader = partial(
+                load_state_dict_with_sharded_ple,
+                model_dir=self.model_config.local_path,
+                expected_parts=config.text_config.split_ngram_parts,
             )
+
+            fsdp2_load_full_state_dict(module, full_state, None, offload_policy, state_dict_loader=loader)
             if offload_policy and not self.engine_config.forward_only:
                 restore_ple_device(module)
         else:

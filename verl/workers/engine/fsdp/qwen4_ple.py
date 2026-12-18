@@ -15,24 +15,21 @@
 """Load Qwen4 PLE and describe its live rollout layout."""
 
 import json
+import logging
 from collections import defaultdict
+from contextlib import ExitStack
+from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
 from safetensors import SafetensorError, safe_open
-from torch.distributed.tensor import DTensor, Shard
+from torch.distributed.tensor import DTensor
 
 
 @lru_cache(maxsize=16)
-def checkpoint_parts(model_dir, name, rows, width, expected_parts, *, split_direct=True):
-    """Check HF headers and plan the row partitions required by the rollout loader."""
-    if type(expected_parts) is not int or expected_parts <= 0:
-        raise ValueError(f"Invalid split_ngram_parts for {name}: {expected_parts}")
-    rows_per_part = (rows + expected_parts - 1) // expected_parts
-    if rows_per_part * (expected_parts - 1) >= rows:
-        raise ValueError(f"Empty PLE output part for {rows} rows and split_ngram_parts={expected_parts}")
+def _weight_map(model_dir):
     root = Path(model_dir)
     index_path = root / "model.safetensors.index.json"
     if index_path.is_file():
@@ -45,6 +42,19 @@ def checkpoint_parts(model_dir, name, rows, width, expected_parts, *, split_dire
             weights = dict.fromkeys(checkpoint.keys(), candidates[0].name)
     if not isinstance(weights, dict):
         raise ValueError("Expected a safetensors weight_map dictionary")
+    return weights
+
+
+@lru_cache(maxsize=16)
+def checkpoint_parts(model_dir, name, rows, width, expected_parts, *, split_direct=True):
+    """Check HF headers and plan the row partitions required by the rollout loader."""
+    if type(expected_parts) is not int or expected_parts <= 0:
+        raise ValueError(f"Invalid split_ngram_parts for {name}: {expected_parts}")
+    rows_per_part = (rows + expected_parts - 1) // expected_parts
+    if rows_per_part * (expected_parts - 1) >= rows:
+        raise ValueError(f"Empty PLE output part for {rows} rows and split_ngram_parts={expected_parts}")
+    root = Path(model_dir)
+    weights = _weight_map(model_dir)
     prefix = name.removesuffix(".weight") + ".shard_"
     files = defaultdict(list)
     for key, filename in weights.items():
@@ -121,100 +131,159 @@ def restore_ple_device(model: torch.nn.Module) -> None:
             embedding.to(weight.device_mesh.device_type)
 
 
-@torch.no_grad()
-def load_state_dict_with_sharded_ple(model, full_state, *, options, chunk_bytes=64 * 1024**2):
-    """Load ordinary weights normally and stream PLE into existing row shards.
+_PLE_SUFFIX = ".ple.ple_embedding.ngram_embedding.weight"
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
 
-    Rank 0 retains the full CPU PLE source. Only one bounded chunk is staged on
-    the collective device at a time, in the destination parameter dtype.
-    Supports one Shard(0) mesh axis, optionally with replicated axes.
-    """
-    from dataclasses import replace
 
-    from torch.distributed.checkpoint.state_dict import set_model_state_dict
+def _source_parts(model_dir, name, shape, count):
+    layout = checkpoint_parts(model_dir, name, *shape, count, split_direct=False)
+    return layout if layout is not None else ((name, 0, shape[0]),)
 
-    # Read live parameters without detach: Ascend DTensors moved from CPU to
-    # NPU can fail in detach() while reconstructing their storage wrapper.
-    # This loader already runs under no_grad; no autograd graph is retained.
-    state = model.state_dict(keep_vars=True)
-    names = sorted(name for name in state if name.endswith(".ple.ple_embedding.ngram_embedding.weight"))
-    plans = {}
+
+def _check_ranks(error, stage):
+    errors = [None] * dist.get_world_size()
+    dist.all_gather_object(errors, error)
+    if any(errors):
+        raise ValueError(f"Qwen4 {stage} failed: {errors}")
+
+
+def load_regular_hf_weights(model, model_dir, dtype):
+    """Use Transformers 5.26's normal converters while PLE remains on meta."""
+    from transformers.conversion_mapping import get_model_conversion_mapping
+    from transformers.modeling_utils import LoadStateDictConfig
+
+    names = {name: param for name, param in model.named_parameters() if name.endswith(_PLE_SUFFIX)}
+    if not names or any(not table.is_meta for table in names.values()):
+        raise ValueError("Expected deferred meta PLE tables")
+    count = model.config.text_config.split_ngram_parts
+    deferred = {
+        key for name, table in names.items() for key, _, _ in _source_parts(model_dir, name, table.shape, count)
+    }
+    files = defaultdict(list)
+    for key, filename in _weight_map(model_dir).items():
+        if key not in deferred:
+            files[filename].append(key)
+    config = LoadStateDictConfig(
+        pretrained_model_name_or_path=str(model_dir),
+        dtype=dtype,
+        dtype_plan=model._get_dtype_plan(dtype),
+        weight_mapping=get_model_conversion_mapping(model, None, None),
+        use_safetensors=True,
+    )
+    with ExitStack() as stack:
+        state = {}
+        for filename, keys in files.items():
+            source = stack.enter_context(safe_open(Path(model_dir) / filename, framework="pt", device="cpu"))
+            for key in keys:
+                state[key] = source.get_slice(key)
+        info, _ = model._load_pretrained_model(model, state, None, config)
+    # HF would otherwise allocate and randomize the deferred full parameter.
+    if not set(names).issubset(info.missing_keys):
+        raise ValueError("A deferred PLE table was unexpectedly loaded by Transformers")
+    info.missing_keys.difference_update(names)
+    for table in names.values():
+        table._is_hf_initialized = True
+    info = model._finalize_model_loading(model, config, info)
+    if info.missing_keys or info.mismatched_keys or info.conversion_errors or info.error_msgs:
+        raise ValueError(f"Incomplete ordinary checkpoint load: {info}")
+    if not all(model.get_parameter(name).is_meta for name in names):
+        raise RuntimeError("Unexpected full PLE allocation during HF load")
+    model.set_use_kernels(False)
+    logger.info("[Q4_VP_INIT] rank=0 deferred=%d HF keys, tables=%d on meta", len(deferred), len(names))
+
+
+def init_ple_model(model_cls, config, model_dir, dtype):
+    """Build the same meta model on all ranks and load only regular HF weights on rank zero."""
     error = None
     try:
+        with torch.device("meta"):
+            model = model_cls._from_config(deepcopy(config), dtype=dtype).eval()
+        if dist.get_rank() == 0:
+            load_regular_hf_weights(model, model_dir, dtype)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    _check_ranks(error, "HF initialization")
+    return model
+
+
+def materialize_ple_shards(model):
+    """Materialize rank zero's local meta shards before verl calls model.to(device)."""
+    error = None
+    try:
+        names = [key for key, _ in model.named_parameters() if key.endswith(_PLE_SUFFIX)]
         if not names:
-            raise ValueError("No Qwen4 PLE weights found for sharded initialization")
-        if chunk_bytes <= 0:
-            raise ValueError("chunk_bytes must be positive")
-        if not options.full_state_dict or not options.broadcast_from_rank0:
-            raise ValueError("PLE initialization requires full_state_dict and broadcast_from_rank0")
+            raise ValueError("No PLE table after Turbo wrapping")
+        for name in names:
+            param = model.get_parameter(name)
+            if not isinstance(param, DTensor) or not param.is_meta:
+                raise ValueError(f"Expected a meta VP DTensor for {name}")
+            if dist.get_rank() == 0:
+                model.get_submodule(name.removesuffix(".weight")).to_empty(
+                    device=param.device_mesh.device_type, recurse=False
+                )
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    _check_ranks(error, "VP materialization")
+
+
+@torch.no_grad()
+def load_state_dict_with_sharded_ple(model, full_state, *, options, model_dir, expected_parts, chunk_bytes=64 << 20):
+    """Restore ordinary DCP weights, then read this rank's PLE rows from the original files."""
+    from dataclasses import replace
+
+    from fsdp_turbo.distributed.vocab_parallel import load_vocab_weight_
+    from torch.distributed.checkpoint.state_dict import set_model_state_dict
+
+    state = model.state_dict(keep_vars=True)
+    names = sorted(name for name in state if name.endswith(_PLE_SUFFIX))
+    error = None
+    try:
+        if not names or not options.full_state_dict or not options.broadcast_from_rank0:
+            raise ValueError("Expected full-state broadcast and PLE tables")
         if dist.get_rank() == 0:
             missing = set(state) - set(full_state)
             unexpected = set(full_state) - set(state)
             if missing or unexpected:
                 raise ValueError(f"State dict mismatch: missing={sorted(missing)}, unexpected={sorted(unexpected)}")
         for name in names:
-            param = state[name]
-            if not isinstance(param, DTensor) or param.ndim != 2:
+            if not isinstance(state[name], DTensor):
                 raise ValueError(f"{name} must be a row-sharded 2D DTensor")
-            axes = [i for i, placement in enumerate(param.placements) if not placement.is_replicate()]
-            if len(axes) != 1 or type(param.placements[axes[0]]) is not Shard:
-                raise ValueError(f"Unsupported PLE placements for {name}: {param.placements}")
-            axis = axes[0]
-            if param.placements[axis].dim != 0:
-                raise ValueError(f"{name} must be sharded along rows")
-            coordinate = param.device_mesh.get_coordinate()
-            if coordinate is None:
-                raise ValueError(f"Current rank is not in the PLE mesh for {name}")
-            rows, width = param.shape
-            world = param.device_mesh.size(axis)
-            rank_rows = (rows + world - 1) // world
-            start = min(rows, coordinate[axis] * rank_rows)
-            stop = min(rows, start + rank_rows)
-            local = param.to_local()
-            if local.is_meta or tuple(local.shape) != (stop - start, width):
-                raise ValueError(f"Invalid local PLE shard for {name}: {local.shape}")
-            row_bytes = width * param.element_size()
-            if chunk_bytes < row_bytes:
-                raise ValueError(f"chunk_bytes cannot hold one row of {name}")
-            if dist.get_rank() == 0:
-                source = full_state.get(name)
-                if (
-                    not isinstance(source, torch.Tensor)
-                    or source.is_meta
-                    or source.device.type != "cpu"
-                    or tuple(source.shape) != tuple(param.shape)
-                ):
-                    raise ValueError(f"Rank 0 requires a full CPU source for {name}")
-            plans[name] = (start, stop, chunk_bytes // row_bytes, local.device)
     except ValueError as exc:
         error = str(exc)
-    errors = [None] * dist.get_world_size()
-    dist.all_gather_object(errors, error)
-    if any(errors):
-        raise ValueError(f"Invalid sharded PLE initialization: {errors}")
+    _check_ranks(error, "ordinary state validation")
+    regular = {name: value for name, value in full_state.items() if name not in names}
+    result = set_model_state_dict(model, regular, options=replace(options, strict=False))
+    error = None
+    try:
+        missing = set(result.missing_keys) - set(names)
+        if missing or result.unexpected_keys:
+            raise RuntimeError(f"State dict mismatch: missing={sorted(missing)}, unexpected={result.unexpected_keys}")
+        state = model.state_dict(keep_vars=True)
+        weights = _weight_map(model_dir)
+        for name in names:
+            weight = state[name]
+            layout = _source_parts(model_dir, name, weight.shape, expected_parts)
+            with ExitStack() as stack:
+                handles = {}
 
-    # Keep ordinary keys strict: only the explicitly streamed PLE keys may be missing.
-    regular_state = {name: value for name, value in full_state.items() if name not in plans}
-    result = set_model_state_dict(model, regular_state, options=replace(options, strict=False))
-    missing = set(result.missing_keys) - set(names)
-    if missing or result.unexpected_keys:
-        raise RuntimeError(f"State dict mismatch: missing={sorted(missing)}, unexpected={result.unexpected_keys}")
+                def read_rows(key, start, stop, handles=handles, stack=stack):
+                    filename = weights[key]
+                    if filename not in handles:
+                        opened = safe_open(Path(model_dir) / filename, framework="pt", device="cpu")
+                        handles[filename] = stack.enter_context(opened)
+                    return handles[filename].get_slice(key)[start:stop]
 
-    # set_model_state_dict may replace storage; obtain the actual destination again.
-    state = model.state_dict(keep_vars=True)
-    for name in names:
-        param = state[name]
-        local = param.to_local()
-        start, stop, chunk_rows, device = plans[name]
-        rows, width = param.shape
-        for offset in range(0, rows, chunk_rows):
-            size = min(chunk_rows, rows - offset)
-            chunk = torch.empty((size, width), dtype=param.dtype, device=device)
-            if dist.get_rank() == 0:
-                chunk.copy_(full_state[name].narrow(0, offset, size))
-            dist.broadcast(chunk, src=0)
-            left, right = max(start, offset), min(stop, offset + size)
-            if left < right:
-                local.narrow(0, left - start, right - left).copy_(chunk.narrow(0, left - offset, right - left))
-            del chunk
+                rows = load_vocab_weight_(weight, layout, read_rows, max_chunk_bytes=chunk_bytes)
+                logger.info(
+                    "[Q4_VP_INIT] rank=%s table=%s rows=%d files=%d dtype=%s",
+                    dist.get_rank(),
+                    name,
+                    rows,
+                    len(handles),
+                    weight.dtype,
+                )
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    _check_ranks(error, "local row loading")
     return result

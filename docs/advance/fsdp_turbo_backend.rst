@@ -317,3 +317,11 @@ is used for HF export. A dense, direct weight retains its original name and dtyp
 Only headers are read. The payload comes from
 the current actor. This requires the Turbo VP export API and a valid
 split count. Invalid layouts fail without falling through to a full gather.
+
+With Qwen4 PLE sharded loading enabled, all ranks construct the table on
+meta. Rank zero uses Transformers 5.26 loading and finalization for ordinary
+keys only. After VP sharding and the regular FSDP load, each rank reads the
+intersection of its VP interval with the checkpoint parts directly from local
+safetensors. The model directory must be readable on every worker. Both a
+single direct tensor and numbered BF16 parts are supported. This path requires
+the Turbo VP row loader and a single row-sharding axis.
