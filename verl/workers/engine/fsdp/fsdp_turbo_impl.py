@@ -192,14 +192,11 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _export_weight(self, name, param, device):
         config = self.model_config.hf_config
         if config.model_type == "qwen4_moe" and name.endswith(".ple.ple_embedding.ngram_embedding.weight"):
-            from .qwen4_ple import checkpoint_parts, iter_ple_shards
+            from .qwen4_ple import iter_ple_shards
 
-            # The checkpoint layout determines the wire format independently of sharded initialization.
             expected = getattr(getattr(config, "text_config", config), "split_ngram_parts", None)
-            parts = checkpoint_parts(self.model_config.local_path, name, *param.shape, expected_parts=expected)
-            if parts is not None:
-                yield from iter_ple_shards(name, param, parts, device)
-                return
+            yield from iter_ple_shards(name, param, self.model_config.local_path, expected, device)
+            return
         yield from super()._export_weight(name, param, device)
 
     def forward_backward_batch(self, data, loss_function, forward_only=False):

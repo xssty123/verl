@@ -308,3 +308,12 @@ The Ascend example uses packed tokens with CP=SP=1. The actor replays
 rollout routes for both old log probabilities and policy updates. The
 reference model uses its own router. Keep the separate PLE sharded load
 and streaming export enabled for this model.
+
+Qwen4 PLE export uses FSDPTurbo's ``iter_vocab_weight_parts`` before the
+ordinary DTensor gather. The input checkpoint may store a direct table
+or numbered shards. For a VP weight both produce BF16 ``shard_i.weight`` tensors in
+``text_config.split_ngram_parts`` order, including when the same stream
+is used for HF export. A dense, direct weight retains its original name and dtype.
+Only headers are read. The payload comes from
+the current actor. This requires the Turbo VP export API and a valid
+split count. Invalid layouts fail without falling through to a full gather.

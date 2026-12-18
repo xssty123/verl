@@ -95,11 +95,18 @@ def _worker(rank, world, rendezvous):
                     # The second part therefore needs live data from two owners.
                     with torch.no_grad():
                         actual.add_(1)
-                    layout = ple.checkpoint_parts(Path(rendezvous).parent, name, rows, 3, expected_parts=3)
-                    parts = list(ple.iter_ple_shards(name, dict(model.named_parameters())[name], layout, "cpu"))
+                    root = Path(rendezvous).parent
                     prefix = name.removesuffix(".weight")
-                    assert [key for key, _ in parts] == [f"{prefix}.shard_{i}.weight" for i in range(3)]
-                    torch.testing.assert_close(torch.cat([part for _, part in parts]), (source + 1).bfloat16())
+                    with patch.object(DTensor, "full_tensor", side_effect=AssertionError("full PLE allocation")):
+                        for folder in (root, root / "direct"):
+                            live = dict(model.named_parameters())[name]
+                            parts = list(ple.iter_ple_shards(name, live, folder, 3, "cpu"))
+                            assert [key for key, _ in parts] == [f"{prefix}.shard_{i}.weight" for i in range(3)]
+                            torch.testing.assert_close(torch.cat([part for _, part in parts]), (source + 1).bfloat16())
+                    # Only one member of each VP group fails to read its local checkpoint.
+                    folder = root if rank % 2 else root / "inaccessible"
+                    with pytest.raises(ValueError, match="Invalid vocabulary"):
+                        next(ple.iter_ple_shards(name, live, folder, 3, "cpu"))
 
                 # A missing CPU source must fail on all ranks before tensor broadcasts.
                 with pytest.raises(ValueError, match="State dict mismatch"):
@@ -165,4 +172,37 @@ def test_ple_streaming_distributed(tmp_path):
     save_file(keys, tmp_path / "weights.safetensors")
     index = {"weight_map": dict.fromkeys(keys, "weights.safetensors")}
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+    (tmp_path / "direct").mkdir()
+    save_file(
+        {"layer.ple.ple_embedding.ngram_embedding.weight": torch.zeros(7, 3, dtype=torch.bfloat16)},
+        tmp_path / "direct/model.safetensors",
+    )
     mp.spawn(_worker, args=(4, str(tmp_path / "rendezvous")), nprocs=4, join=True)
+
+
+@pytest.mark.parametrize("parts", [0, None, -1, 5])
+def test_bad_export_count(tmp_path, parts):
+    with pytest.raises(ValueError, match="split_ngram_parts"):
+        _load_helper().checkpoint_parts(tmp_path, "layer.weight", 7, 3, parts)
+
+
+@pytest.mark.parametrize("bad", [torch.zeros(6, 3), torch.zeros(7, 3, dtype=torch.int64)])
+def test_invalid_direct_header(tmp_path, bad):
+    save_file({"layer.weight": bad}, tmp_path / "model.safetensors")
+    with pytest.raises(ValueError, match="Invalid direct"):
+        _load_helper().checkpoint_parts(tmp_path, "layer.weight", 7, 3, 3)
+
+
+def test_numbered_parts_in_multiple_files(tmp_path):
+    name = "layer.ple.ple_embedding.ngram_embedding"
+    parts = {f"{name}.shard_{i}.weight": torch.zeros(2, 3, dtype=torch.bfloat16) for i in range(12)}
+    weight_map = {}
+    for i in range(2):
+        filename = f"model-{i}.safetensors"
+        tensors = {k: parts[k] for k in sorted(parts)[i::2]}
+        tensors[f"ordinary.{i}"] = torch.ones(3)
+        save_file(tensors, tmp_path / filename)
+        weight_map.update(dict.fromkeys(tensors, filename))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    layout = _load_helper().checkpoint_parts(tmp_path, name + ".weight", 24, 3, 12)
+    assert layout == tuple((key, 2 * i, 2) for i, key in enumerate(parts))

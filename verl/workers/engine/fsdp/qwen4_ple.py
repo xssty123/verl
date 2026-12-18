@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Stream the live Qwen4 PLE embedding under its checkpoint shard names."""
+"""Load Qwen4 PLE and describe its live rollout layout."""
 
 import json
 from collections import defaultdict
@@ -21,13 +21,18 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from safetensors import safe_open
+from safetensors import SafetensorError, safe_open
 from torch.distributed.tensor import DTensor, Shard
 
 
 @lru_cache(maxsize=16)
-def checkpoint_parts(model_dir, name, rows, width, expected_parts=None):
-    """Return the HF shard layout, or None for a direct weight. Never read tensor data."""
+def checkpoint_parts(model_dir, name, rows, width, expected_parts, *, split_direct=True):
+    """Check HF headers and plan the row partitions required by the rollout loader."""
+    if type(expected_parts) is not int or expected_parts <= 0:
+        raise ValueError(f"Invalid split_ngram_parts for {name}: {expected_parts}")
+    rows_per_part = (rows + expected_parts - 1) // expected_parts
+    if rows_per_part * (expected_parts - 1) >= rows:
+        raise ValueError(f"Empty PLE output part for {rows} rows and split_ngram_parts={expected_parts}")
     root = Path(model_dir)
     index_path = root / "model.safetensors.index.json"
     if index_path.is_file():
@@ -38,19 +43,31 @@ def checkpoint_parts(model_dir, name, rows, width, expected_parts=None):
             raise ValueError(f"Expected a safetensors index or a single weights file in {root}")
         with safe_open(candidates[0], framework="pt", device="cpu") as checkpoint:
             weights = dict.fromkeys(checkpoint.keys(), candidates[0].name)
+    if not isinstance(weights, dict):
+        raise ValueError("Expected a safetensors weight_map dictionary")
     prefix = name.removesuffix(".weight") + ".shard_"
     files = defaultdict(list)
     for key, filename in weights.items():
         if key.startswith(prefix) and key.endswith(".weight"):
             index = key[len(prefix) : -len(".weight")]
-            if not index.isdecimal():
+            if not index.isascii() or not index.isdecimal() or index != str(int(index)):
                 raise ValueError(f"Invalid Qwen4 PLE shard name {key}")
             files[filename].append((int(index), key))
 
     if name in weights:
         if files:
             raise ValueError(f"Mixed direct and sharded Qwen4 PLE weights for {name}")
-        return None
+        with safe_open(root / weights[name], framework="pt", device="cpu") as checkpoint:
+            header = checkpoint.get_slice(name)
+            if tuple(header.get_shape()) != (rows, width) or header.get_dtype() not in ("BF16", "F32"):
+                raise ValueError(f"Invalid direct Qwen4 PLE weight {name}")
+        if not split_direct:
+            return None
+        # Use the receiver's row layout without gathering a direct VP weight.
+        return tuple(
+            (f"{prefix}{i}.weight", start, min(rows_per_part, rows - start))
+            for i, start in enumerate(range(0, rows, rows_per_part))
+        )
 
     parts = []
     for filename, keys in files.items():
@@ -61,9 +78,8 @@ def checkpoint_parts(model_dir, name, rows, width, expected_parts=None):
     parts.sort()
     if not parts:
         raise ValueError(f"Missing Qwen4 PLE checkpoint shards for {name} in {root}")
-    if expected_parts is not None and len(parts) != expected_parts:
+    if len(parts) != expected_parts:
         raise ValueError(f"Expected {expected_parts} Qwen4 PLE shards for {name}, found {len(parts)}")
-    rows_per_part = (rows + len(parts) - 1) // len(parts)
     layout = []
     for expected, (index, key, shape, dtype) in enumerate(parts):
         start = expected * rows_per_part
@@ -74,40 +90,24 @@ def checkpoint_parts(model_dir, name, rows, width, expected_parts=None):
     return tuple(layout)
 
 
-def iter_ple_shards(name, param, parts, device):
-    """Broadcast only the actor rows needed for one vLLM checkpoint shard at a time."""
-    rows, width = param.shape
-    group = None
-    rank = 0
-    world = 1
-    local = param
-    if isinstance(param, DTensor):
-        axes = [i for i, p in enumerate(param.placements) if not p.is_replicate()]
-        if axes:
-            placement = param.placements[axes[0]]
-            if len(axes) != 1 or type(placement) is not Shard or placement.dim != 0:
-                raise ValueError(f"Unsupported Qwen4 PLE placements for {name}: {param.placements}")
-            group = param.device_mesh.get_group(axes[0])
-            rank, world = dist.get_rank(group), dist.get_world_size(group)
-        local = param.to_local()
-    local = local.detach()
-    rank_rows = (rows + world - 1) // world
-    expected_rows = max(0, min(rank_rows, rows - rank * rank_rows))
-    if tuple(local.shape) != (expected_rows, width):
-        raise ValueError(f"Unexpected Qwen4 PLE local shape on rank {rank}: {local.shape}")
+def iter_ple_shards(name, param, model_dir, expected_parts, device):
+    """Resolve the checkpoint inside Turbo's collective layout validation."""
+    from fsdp_turbo.distributed.vocab_parallel import iter_vocab_weight_parts
 
-    for key, start, size in parts:
-        stop = start + size
-        chunk = torch.empty((size, width), dtype=torch.bfloat16, device=device)
-        for owner in range(start // rank_rows, (stop - 1) // rank_rows + 1):
-            base = owner * rank_rows
-            left, right = max(start, base), min(stop, base + rank_rows)
-            target = chunk.narrow(0, left - start, right - left)
-            if rank == owner:
-                target.copy_(local.narrow(0, left - base, right - left))
-            if world > 1:
-                dist.broadcast(target, src=dist.get_global_rank(group, owner), group=group)
-        yield key, chunk
+    def distributed_parts():
+        try:
+            yield from checkpoint_parts(model_dir, name, *param.shape, expected_parts)
+        except SafetensorError as exc:
+            raise ValueError(f"Unreadable Qwen4 PLE header for {name}: {exc}") from exc
+
+    if isinstance(param, DTensor):
+        parts = distributed_parts()
+    else:
+        parts = checkpoint_parts(model_dir, name, *param.shape, expected_parts, split_direct=False)
+        if parts is None:
+            yield name, param
+            return
+    yield from iter_vocab_weight_parts(param, parts, device=device, dtype=torch.bfloat16)
 
 
 def restore_ple_device(model: torch.nn.Module) -> None:
