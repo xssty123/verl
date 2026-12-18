@@ -324,4 +324,7 @@ keys only. After VP sharding and the regular FSDP load, each rank reads the
 intersection of its VP interval with the checkpoint parts directly from local
 safetensors. The model directory must be readable on every worker. Both a
 single direct tensor and numbered BF16 parts are supported. This path requires
-the Turbo VP row loader and a single row-sharding axis.
+the Turbo VP row loader and a single row-sharding axis. All workers agree
+on the table names and finish header validation before entering the first VP
+collective. Turbo checks the layout within each VP group before reading rows.
+Workers synchronize read failures after each table, before loading the next.

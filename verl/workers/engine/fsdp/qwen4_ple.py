@@ -141,11 +141,14 @@ def _source_parts(model_dir, name, shape, count):
     return layout if layout is not None else ((name, 0, shape[0]),)
 
 
-def _check_ranks(error, stage):
-    errors = [None] * dist.get_world_size()
-    dist.all_gather_object(errors, error)
+def _check_ranks(error, stage, *, tables=None):
+    reports = [None] * dist.get_world_size()
+    dist.all_gather_object(reports, (error, tables))
+    errors = [message for message, _ in reports]
     if any(errors):
         raise ValueError(f"Qwen4 {stage} failed: {errors}")
+    if any(names != tables for _, names in reports):
+        raise ValueError(f"Qwen4 {stage} failed: PLE tables differ across ranks")
 
 
 def load_regular_hf_weights(model, model_dir, dtype):
@@ -251,7 +254,7 @@ def load_state_dict_with_sharded_ple(model, full_state, *, options, model_dir, e
                 raise ValueError(f"{name} must be a row-sharded 2D DTensor")
     except ValueError as exc:
         error = str(exc)
-    _check_ranks(error, "ordinary state validation")
+    _check_ranks(error, "ordinary state validation", tables=names)
     regular = {name: value for name, value in full_state.items() if name not in names}
     result = set_model_state_dict(model, regular, options=replace(options, strict=False))
     error = None
@@ -261,9 +264,16 @@ def load_state_dict_with_sharded_ple(model, full_state, *, options, model_dir, e
             raise RuntimeError(f"State dict mismatch: missing={sorted(missing)}, unexpected={result.unexpected_keys}")
         state = model.state_dict(keep_vars=True)
         weights = _weight_map(model_dir)
-        for name in names:
+        # No worker may enter Turbo's VP collective until all headers are available.
+        layouts = {name: _source_parts(model_dir, name, state[name].shape, expected_parts) for name in names}
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    _check_ranks(error, "local row loading preparation")
+
+    for name, layout in layouts.items():
+        error = None
+        try:
             weight = state[name]
-            layout = _source_parts(model_dir, name, weight.shape, expected_parts)
             with ExitStack() as stack:
                 handles = {}
 
@@ -283,7 +293,7 @@ def load_state_dict_with_sharded_ple(model, full_state, *, options, model_dir, e
                     len(handles),
                     weight.dtype,
                 )
-    except Exception as exc:
-        error = f"{type(exc).__name__}: {exc}"
-    _check_ranks(error, "local row loading")
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        _check_ranks(error, f"local row loading for {name}")
     return result

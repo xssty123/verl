@@ -16,6 +16,7 @@
 
 import importlib.util
 import json
+from datetime import timedelta
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,7 +41,9 @@ def _load_helper():
 
 
 def _worker(rank, world, rendezvous):
-    dist.init_process_group("gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=world)
+    dist.init_process_group(
+        "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=world, timeout=timedelta(seconds=60)
+    )
     try:
         mesh = init_device_mesh("cpu", (2, 2))
         ple = _load_helper()
@@ -133,8 +136,12 @@ def _worker(rank, world, rendezvous):
                             assert [key for key, _ in parts] == [f"{prefix}.shard_{i}.weight" for i in range(3)]
                             torch.testing.assert_close(torch.cat([part for _, part in parts]), (source + 1).bfloat16())
                     # One local file failure must surface on all ranks.
-                    with pytest.raises(ValueError, match="local row loading"):
+                    with (
+                        patch("fsdp_turbo.distributed.vocab_parallel.load_vocab_weight_") as vp_load,
+                        pytest.raises(ValueError, match="local row loading preparation"),
+                    ):
                         loader(model, full, options=options, model_dir=root if rank else root / "absent")
+                    vp_load.assert_not_called()
                     # Only one member of each VP group fails to read its local checkpoint.
                     folder = root if rank % 2 else root / "inaccessible"
                     with pytest.raises(ValueError, match="Invalid vocabulary"):
@@ -148,6 +155,39 @@ def _worker(rank, world, rendezvous):
                 missing_regular = {name: source} if rank == 0 else {}
                 with pytest.raises(ValueError, match="ordinary"):
                     loader(model, missing_regular, options=options, chunk_bytes=24)
+
+        with pytest.raises(ValueError, match="PLE tables differ"):
+            ple._check_ranks(None, "table order", tables=[name] if rank else [name, "extra"])
+
+        # A read failure on one rank must stop every worker before the next VP collective.
+        from fsdp_turbo.distributed.vocab_parallel import load_vocab_weight_
+
+        second = "other.ple.ple_embedding.ngram_embedding.weight"
+        state = {name: param, second: param}
+        entered = []
+
+        def load_table(weight, layout, read_rows, **kwargs):
+            entered.append(layout[0][0])
+            if rank == 0:
+
+                def read_rows(*args):
+                    raise OSError("read failed")
+
+            return load_vocab_weight_(weight, layout, read_rows, **kwargs)
+
+        with (
+            patch.object(model, "state_dict", return_value=state),
+            patch(
+                "torch.distributed.checkpoint.state_dict.set_model_state_dict",
+                return_value=SimpleNamespace(missing_keys=list(state), unexpected_keys=[]),
+            ),
+            patch.object(ple, "_source_parts", side_effect=lambda _dir, key, *_: ((key, 0, 1),)),
+            patch.object(ple, "_weight_map", return_value={name: "model.safetensors"}),
+            patch("fsdp_turbo.distributed.vocab_parallel.load_vocab_weight_", side_effect=load_table),
+            pytest.raises(ValueError, match="read failed"),
+        ):
+            loader(model, state if rank == 0 else {}, options=options)
+        assert entered == [name]
 
         # Replicated PLE is explicitly unsupported: there is no bounded local shard.
         model.layer.ple.ple_embedding.ngram_embedding.weight = torch.nn.Parameter(torch.zeros(1, 3))
