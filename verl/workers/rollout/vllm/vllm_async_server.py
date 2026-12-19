@@ -25,6 +25,7 @@ from pprint import pprint
 from typing import Any, Callable, Optional
 
 import ray
+import torch
 import vllm.entrypoints.cli.serve
 from packaging import version
 from ray.actor import ActorHandle
@@ -609,6 +610,13 @@ class vLLMHttpServer:
         engine_args = AsyncEngineArgs.from_cli_args(args)
         usage_context = UsageContext.OPENAI_API_SERVER
         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
+        hf_config = self.model_config.hf_config
+        if (
+            getattr(hf_config, "model_type", None) == "qwen4_moe"
+            and getattr(hf_config, "head_dtype", None) == "float32"
+            and getattr(vllm_config.model_config, "head_dtype", None) != torch.float32
+        ):
+            raise RuntimeError("Qwen4 FP32 head requires rollout.engine_kwargs.vllm.hf_overrides.head_dtype=float32")
         vllm_config.parallel_config.data_parallel_master_port = self._dp_master_port
         if self._placement_group is not None and vllm_config.parallel_config.distributed_executor_backend == "ray":
             vllm_config.parallel_config.placement_group = self._placement_group
