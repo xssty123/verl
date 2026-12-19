@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Qwen4-35B-A3B GRPO with FSDP-Turbo on Ascend. Pass a3 or a5, then optional --dry-run.
 # Frozen CPU n-gram lookup. Rollout baseline: vLLM ebf0f0c0, vLLM-Ascend 0ec97ef2, Transformers 5.26.0.
-# ENABLE_R3=1 requires FSDP-Turbo with the Qwen4 native replay router and vLLM expert IDs.
+# R3 is enabled by default. It requires the native Qwen4 replay router in FSDP-Turbo
+# (Ascend/FSDPTurbo#610) and a vLLM build that returns routed expert IDs.
 # AscendC GDN needs fla_npu and the MindSpeed-OPS ad91dee6 Python sources on PYTHONPATH.
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -44,13 +45,7 @@ MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-2048}
 ROLLOUT_N=${ROLLOUT_N:-5}
 TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-10}
 PROJECT_NAME=${PROJECT_NAME:-GRPO-Qwen4}
-ENABLE_R3=${ENABLE_R3:-0}
-case "$ENABLE_R3" in
-    0) suffix="" ;;
-    1) suffix="-r3" ;;
-    *) echo "ENABLE_R3 must be 0 or 1" >&2; exit 2 ;;
-esac
-EXPERIMENT_NAME=${EXPERIMENT_NAME:-qwen4-frozen-ngram-$target$suffix}
+EXPERIMENT_NAME=${EXPERIMENT_NAME:-qwen4-frozen-ngram-$target-r3}
 LOG_DIR=${LOG_DIR:-logs}
 CHECKPOINT_DIR=${CHECKPOINT_DIR:-$root/checkpoints/$EXPERIMENT_NAME}
 
@@ -71,7 +66,7 @@ if (( !dry_run )); then
         if [[ ! -f "$path" ]]; then echo "File not found: $path" >&2; exit 1; fi
     done
     mkdir -p "$LOG_DIR"
-    python3 - "$MODEL_PATH/config.json" "$ENABLE_R3" <<'CHECK'
+    python3 - "$MODEL_PATH/config.json" <<'CHECK'
 import json
 import sys
 from importlib.util import find_spec
@@ -88,13 +83,6 @@ for package in ("verl", "fsdp_turbo", "vllm", "vllm_ascend"):
     print(package, spec.origin)
 
 from fsdp_turbo.models.qwen.qwen4_moe import Qwen4MoeForConditionalGeneration
-
-if sys.argv[2] == "1":
-    from fsdp_turbo.models.qwen.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextTopKRouter
-    from fsdp_turbo.rl_accelerate.router_replay import resolve_router_replay
-
-    if "resolve_router_replay" not in Qwen4MoeTextTopKRouter.forward.__code__.co_names:
-        raise RuntimeError("ENABLE_R3 requires the native Qwen4 replay router in FSDP-Turbo")
 CHECK
     hf_modules_cache=$(python3 -c 'from transformers.utils import HF_MODULES_CACHE; print(HF_MODULES_CACHE)')
     export PYTHONPATH="$PYTHONPATH:$hf_modules_cache"
@@ -114,7 +102,23 @@ layers='model.language_model.layers.{*}'
 expert_list="['${layers}.mlp.experts']"
 fsdp_modules='{model.visual.blocks.\{*\}:{},model.visual.patch_embed:{},model.visual.pos_embed:{},model.language_model.embed_tokens:{},model.language_model.layers.\{*\}:{},lm_head:{}}'
 
-model_args=(
+ALGORITHM=(
+    algorithm.adv_estimator=grpo
+    algorithm.use_kl_in_reward=False
+)
+
+DATA=(
+    "data.train_files=\"$TRAIN_FILE\""
+    "data.val_files=\"$TEST_FILE\""
+    "data.train_batch_size=$TRAIN_BATCH_SIZE"
+    "data.max_prompt_length=$MAX_PROMPT_LENGTH"
+    "data.max_response_length=$MAX_RESPONSE_LENGTH"
+    data.filter_overlong_prompts=True
+    data.filter_overlong_prompts_workers=null
+    data.shuffle=False
+)
+
+MODEL=(
     "actor_rollout_ref.model.path=\"$MODEL_PATH\""
     # Set TRUST_REMOTE_CODE=True only after reviewing the checkpoint's Python code.
     "actor_rollout_ref.model.trust_remote_code=${TRUST_REMOTE_CODE:-False}"
@@ -122,32 +126,22 @@ model_args=(
     actor_rollout_ref.model.enable_gradient_checkpointing=False
     +actor_rollout_ref.model.override_config.attn_implementation=sdpa
     +actor_rollout_ref.model.override_config.head_dtype=float32
-    +actor_rollout_ref.rollout.engine_kwargs.vllm.hf_overrides.head_dtype=float32
     actor_rollout_ref.model.use_fused_kernels=False
-    actor_rollout_ref.actor.fsdp_config.use_torch_compile=False
-    actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.fsdp_plan.output_dtype=null
 )
-if [[ $ENABLE_R3 == 1 ]]; then
-    model_args+=(
-        '+actor_rollout_ref.actor.fsdp_config.router_replay={_target_:verl.workers.config.EngineRouterReplayConfig,mode:R3}'
-        "+actor_rollout_ref.actor.fsdp_config.turbo_config.rl_accelerate.router_replay_plan.apply_modules=['${layers}.mlp.gate']"
-        +actor_rollout_ref.actor.fsdp_config.turbo_config.rl_accelerate.router_replay_plan.num_experts=256
-        actor_rollout_ref.rollout.enable_rollout_routing_replay=True
-    )
-fi
 if [[ $target == a5 ]]; then
-    model_args+=(
+    MODEL+=(
         +actor_rollout_ref.model.override_config.text_config.gdn_implementation=ascendc
         +actor_rollout_ref.model.override_config.text_config.causal_conv1d_implementation=ascendc
     )
 fi
 
-turbo_args=()
+# Share the parallelism and offload settings. Only the actor replays routes.
+TURBO=()
 for role in actor ref; do
     worker="actor_rollout_ref.$role"
     turbo="$worker.fsdp_config.turbo_config"
 
-    turbo_args+=(
+    TURBO+=(
         "$worker.strategy=fsdp_turbo"
         "$worker.fsdp_config.freeze_ple_embeddings=True"
         "$turbo.distributed.fully_shard_parallel_size=$FSDP_SIZE"
@@ -171,30 +165,25 @@ for role in actor ref; do
     )
 done
 
-run_name="${EXPERIMENT_NAME}-$(date +%Y%m%d_%H%M%S)"
-log_file="$LOG_DIR/$run_name.log"
-
-args=(
-    algorithm.adv_estimator=grpo
-    algorithm.use_kl_in_reward=False
-    "data.train_files=\"$TRAIN_FILE\""
-    "data.val_files=\"$TEST_FILE\""
-    "data.train_batch_size=$TRAIN_BATCH_SIZE"
-    "data.max_prompt_length=$MAX_PROMPT_LENGTH"
-    "data.max_response_length=$MAX_RESPONSE_LENGTH"
-    data.filter_overlong_prompts=True
-    data.filter_overlong_prompts_workers=null
-    data.shuffle=False
-    "${model_args[@]}"
-    "${turbo_args[@]}"
+ACTOR=(
     actor_rollout_ref.actor.optim.lr=1e-6
     "actor_rollout_ref.actor.ppo_mini_batch_size=$PPO_MINI_BATCH_SIZE"
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1
     actor_rollout_ref.actor.use_dynamic_bsz=False
     actor_rollout_ref.actor.use_kl_loss=False
+    actor_rollout_ref.actor.fsdp_config.use_torch_compile=False
     actor_rollout_ref.actor.fsdp_config.entropy_checkpointing=True
     actor_rollout_ref.actor.fsdp_config.optimizer_offload=True
+    actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.fsdp_plan.output_dtype=null
+    +actor_rollout_ref.actor.fsdp_config.router_replay.mode=R3
+    "+actor_rollout_ref.actor.fsdp_config.turbo_config.rl_accelerate.router_replay_plan={apply_modules:['${layers}.mlp.gate'],num_experts:256}"
+)
+
+REF=(
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=1
+)
+
+ROLLOUT=(
     actor_rollout_ref.rollout.name=vllm
     # The vLLM worker restores the frozen table from the indexed checkpoint on first sync.
     actor_rollout_ref.rollout.load_format=dummy
@@ -204,9 +193,16 @@ args=(
     "actor_rollout_ref.rollout.gpu_memory_utilization=$ROLLOUT_GPU_MEM_UTIL"
     "actor_rollout_ref.rollout.n=$ROLLOUT_N"
     actor_rollout_ref.rollout.calculate_log_probs=True
+    actor_rollout_ref.rollout.enable_rollout_routing_replay=True
+    "actor_rollout_ref.rollout.max_model_len=$((MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH))"
+    +actor_rollout_ref.rollout.engine_kwargs.vllm.hf_overrides.head_dtype=float32
+    '+actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.weight_nz_mode=0'
     +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_mode=FULL_DECODE_ONLY
     '+actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_capture_sizes=[4,8,12,16,24,32,48,56,64]'
     +actor_rollout_ref.rollout.engine_kwargs.vllm.mm_processor_cache_gb=0
+)
+
+TRAINER=(
     trainer.device=npu
     "trainer.logger=['console']"
     "trainer.project_name=$PROJECT_NAME"
@@ -219,19 +215,33 @@ args=(
     "trainer.test_freq=$test_freq"
     "trainer.total_training_steps=$TOTAL_TRAINING_STEPS"
     "trainer.default_local_dir=\"$CHECKPOINT_DIR\""
+)
 
-    "actor_rollout_ref.rollout.max_model_len=$((MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH))"
-    '+actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.weight_nz_mode=0'
+RUNTIME_ENV=(
     "+ray_kwargs.ray_init.runtime_env.env_vars.USE_HUB_KERNELS=\"$USE_HUB_KERNELS\""
 )
 if [[ -n ${VERL_NGRAM_DIR:-} ]]; then
-    args+=("+ray_kwargs.ray_init.runtime_env.env_vars.VERL_NGRAM_DIR=\"$VERL_NGRAM_DIR\"")
+    RUNTIME_ENV+=("+ray_kwargs.ray_init.runtime_env.env_vars.VERL_NGRAM_DIR=\"$VERL_NGRAM_DIR\"")
 fi
-args+=("$@")
+
+args=(
+    "${ALGORITHM[@]}"
+    "${DATA[@]}"
+    "${MODEL[@]}"
+    "${TURBO[@]}"
+    "${ACTOR[@]}"
+    "${REF[@]}"
+    "${ROLLOUT[@]}"
+    "${TRAINER[@]}"
+    "${RUNTIME_ENV[@]}"
+    "$@"
+)
 if (( dry_run )); then
     printf '%s\n' "${args[@]}"
     exit 0
 fi
+run_name="${EXPERIMENT_NAME}-$(date +%Y%m%d_%H%M%S)"
+log_file="$LOG_DIR/$run_name.log"
 echo "Qwen4 Turbo $target: FSDP=$FSDP_SIZE EP=$EP_SIZE frozen CPU n-grams, rollout TP=$GEN_TP"
 echo "Log: $log_file"
 python3 -m verl.trainer.main_ppo "${args[@]}" 2>&1 | tee "$log_file"
