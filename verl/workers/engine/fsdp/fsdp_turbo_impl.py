@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import logging
-
 import torch
 
 from verl.utils.tensor import tensordict_utils as tu
@@ -22,9 +20,6 @@ from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
 
 from ..base import EngineRegistry
 from .transformer_impl import FSDPEngineWithLMHead
-
-logger = logging.getLogger(__name__)
-logger.setLevel(logging.INFO)
 
 
 class _Float32LMHead(torch.nn.Linear):
@@ -39,7 +34,6 @@ class _Float32LMHead(torch.nn.Linear):
 
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
 class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
-    _qwen4_r3 = False
     _fp32_head = False
 
     def _init_device_mesh(self):
@@ -139,19 +133,6 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
         config = getattr(module, "config", None)
         is_qwen4 = getattr(config, "model_type", None) == "qwen4_moe"
-        plan = getattr(getattr(self.fsdp_turbo_config, "rl_accelerate", None), "router_replay_plan", None)
-        self._qwen4_r3 = is_qwen4 and getattr(plan, "enabled", False)
-        if self._qwen4_r3:
-            if not self.model_config.use_remove_padding or self._is_cp_enabled() or self.use_ulysses_sp:
-                raise ValueError("Qwen4 R3 requires remove_padding and CP=SP=1")
-            if plan.num_experts != config.text_config.num_experts:
-                raise ValueError("Qwen4 R3 num_experts must match the checkpoint")
-            if config.text_config.num_experts_per_tok < 2:
-                raise ValueError("Qwen4 R3 requires top_k >= 2 to recognize zero-filled rows")
-            gates = [layer.mlp.gate for layer in module.model.language_model.layers]
-            if len(set(gates)) != config.text_config.num_hidden_layers:
-                raise ValueError("Qwen4 R3 requires a distinct gate per decoder layer")
-
         self._fp32_head = is_qwen4 and getattr(config, "head_dtype", None) == "float32"
         if self._fp32_head:
             if self.model_config.use_fused_kernels:
@@ -172,11 +153,6 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         full_state = module.state_dict()
         self._turbo = FSDPTurbo(self.fsdp_turbo_config, module)
         module = self._turbo.model
-        if self._qwen4_r3:
-            controller = self._turbo.router_replay_controller
-            if controller is None or controller.num_moe_layers != config.text_config.num_hidden_layers:
-                raise ValueError("Qwen4 R3 requires one gate per decoder layer")
-            self._logged_phases = set()
         self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
             module
         )
@@ -204,14 +180,10 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
         return chain(weights, iter_frozen_weights(self.module)), meta
 
-    def forward_backward_batch(self, data, loss_function, forward_only=False):
-        try:
-            return super().forward_backward_batch(data, loss_function, forward_only)
-        except Exception:
-            # A failed forward will not reach Turbo's optimizer-step cleanup.
-            if self._qwen4_r3:
-                self._turbo.router_replay_controller.clear()
-            raise
+    def prepare_model_outputs(self, output, output_args, micro_batch, logits_processor_func):
+        if self._fp32_head and output.logits.dtype != torch.float32:
+            raise RuntimeError("Qwen4 FP32 projection did not return FP32 logits")
+        return super().prepare_model_outputs(output, output_args, micro_batch, logits_processor_func)
 
     def prepare_model_inputs(self, micro_batch):
         model_inputs, output_args = super().prepare_model_inputs(micro_batch)
@@ -223,13 +195,6 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             raise ValueError(
                 "Rollout routing replay requires routed_experts from rollout.enable_rollout_routing_replay=True"
             )
-        if self._qwen4_r3:
-            text = self.model_config.hf_config.text_config
-            if routes.dtype not in (torch.uint8, torch.int16, torch.int32, torch.int64):
-                raise ValueError("Qwen4 R3 requires integer expert IDs")
-            if routes.shape[-2:] != (text.num_hidden_layers, text.num_experts_per_tok):
-                raise ValueError("Qwen4 R3 layer count or top-k does not match the checkpoint")
-            output_args["replay_start"] = self._turbo.router_replay_controller.resolve_count
         input_ids = micro_batch["input_ids"]
         if routes.is_nested:
             if (
@@ -240,14 +205,6 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
                 raise ValueError(
                     "Rollout routing replay requires routed_experts aligned with the absolute input token positions"
                 )
-        elif self._qwen4_r3:
-            # A matching packed total can still put a token's routes in the next sample.
-            if (
-                routes.ndim != 4
-                or routes.size(0) != input_ids.size(0)
-                or not torch.all(input_ids.offsets().diff() == routes.size(1))
-            ):
-                raise ValueError("Qwen4 R3 requires dense routes to match each input sequence length")
         elif routes.ndim < 3:
             raise ValueError(
                 "Rollout routing replay requires routed_experts with at least 3 dimensions (..., num_layers, top_k)"
@@ -281,22 +238,6 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             )
         model_inputs["routed_experts"] = targets.unsqueeze(0)
         return model_inputs, output_args
-
-    def prepare_model_outputs(self, output, output_args, micro_batch, logits_processor_func):
-        if self._fp32_head and output.logits.dtype != torch.float32:
-            raise RuntimeError("Qwen4 FP32 projection did not return FP32 logits")
-        if "replay_start" in output_args:
-            controller = self._turbo.router_replay_controller
-            resolved = controller.resolve_count - output_args.pop("replay_start")
-            if not controller.is_active or resolved != controller.num_moe_layers:
-                raise RuntimeError(f"Qwen4 R3 replayed {resolved} of {controller.num_moe_layers} gates")
-            phase = "update_actor" if torch.is_grad_enabled() else "old_log_prob"
-            if phase not in self._logged_phases:
-                logger.info(
-                    "[Q4_R3] rank=%s phase=%s gates=%s logits=%s", self.rank, phase, resolved, output.logits.dtype
-                )
-                self._logged_phases.add(phase)
-        return super().prepare_model_outputs(output, output_args, micro_batch, logits_processor_func)
 
     def _is_cp_enabled(self):
         return self._parallel_state.get_cp_group_size() > 1
@@ -358,16 +299,17 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         # getattr fallback: some subclasses (e.g. VeOmniEngine) bypass FSDPEngine.__init__.
         scaler = getattr(self, "scaler", None)
 
+        # Unscale gradients before clip so the clip threshold is applied to true gradient
+        # magnitudes, not scaled ones. scaler.step() will skip the update if any grad is inf/nan.
+        if scaler is not None:
+            scaler.unscale_(self.optimizer)
+
+        from fsdp_turbo.training.clip_grads import clip_grad_norm
+
+        grad_norm_value = clip_grad_norm(model=self.module, max_norm=self.optimizer_config.clip_grad)
+        grad_norm = torch.tensor(grad_norm_value, device=next(self.module.parameters()).device, dtype=torch.float32)
+
         try:
-            # Clip the true gradient magnitudes after undoing loss scaling.
-            if scaler is not None:
-                scaler.unscale_(self.optimizer)
-
-            from fsdp_turbo.training.clip_grads import clip_grad_norm
-
-            grad_norm_value = clip_grad_norm(model=self.module, max_norm=self.optimizer_config.clip_grad)
-            grad_norm = torch.tensor(grad_norm_value, device=next(self.module.parameters()).device, dtype=torch.float32)
-
             if scaler is not None:
                 # scaler handles inf/nan skipping internally via _check_inf_per_device.
                 scaler.step(self.optimizer)
