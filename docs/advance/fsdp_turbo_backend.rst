@@ -295,6 +295,17 @@ The A5 system test saves at step 2 and resumes in a fresh process for step 3.
    bash examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh a5 --dry-run
    bash tests/special_npu/run_qwen4_35b_fsdp_turbo.sh
 
+To replay rollout routes, install FSDP-Turbo with the native Qwen4 router
+(`#610 <https://gitcode.com/Ascend/FSDPTurbo/pull/610>`_) and use a vLLM
+build that returns routed experts. Keep packed inputs and CP=SP=1.
+Only the actor replays routes. The reference model keeps native routing.
+The example uses separate default checkpoint directories for the two modes.
+
+.. code-block:: bash
+
+   ENABLE_R3=1 bash examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh a5
+   ENABLE_R3=1 bash tests/special_npu/run_qwen4_35b_fsdp_turbo.sh
+
 Source of truth
 ---------------
 
@@ -315,3 +326,19 @@ Source of truth
   exports ``PYTHONPATH``).
 * ``.github/workflows/nightly_ascend.yml``: NPU nightly CI workflow (turbo job
   ``nightlyCI_grpo_qwen3_5_2b_fsdp_turbo_vllm_ascend``, scheduled daily).
+
+Rollout Routing Replay
+----------------------
+
+``FSDPTurboEngineWithLMHead`` delegates Rollout Routing Replay
+directly to FSDPTurbo's ``rl_accelerate.router_replay_plan``. Configure explicit
+``rl_accelerate.router_replay_plan.apply_modules`` and ``num_experts`` in your FSDPTurbo YAML config
+(or via Hydra overrides as shown below; use ``["model.language_model.layers.{*}.mlp.gate"]`` for
+Qwen3.5 VLM models), then enable rollout capture and replay in verl:
+
+.. code-block:: bash
+
+   actor_rollout_ref.rollout.enable_rollout_routing_replay=true
+   +actor_rollout_ref.actor.fsdp_config.router_replay.mode=R3
+   +actor_rollout_ref.actor.fsdp_config.turbo_config.rl_accelerate.router_replay_plan.apply_modules='["model.layers.{*}.mlp.gate"]'
+   +actor_rollout_ref.actor.fsdp_config.turbo_config.rl_accelerate.router_replay_plan.num_experts=128

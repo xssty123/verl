@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Qwen4-35B-A3B GRPO with FSDP-Turbo on Ascend. Pass a3 or a5, then optional --dry-run.
 # Frozen CPU n-gram lookup. Rollout baseline: vLLM ebf0f0c0, vLLM-Ascend 0ec97ef2, Transformers 5.26.0.
+# ENABLE_R3=1 requires FSDP-Turbo with the Qwen4 native replay router and vLLM expert IDs.
 # AscendC GDN needs fla_npu and the MindSpeed-OPS ad91dee6 Python sources on PYTHONPATH.
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -43,7 +44,13 @@ MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-2048}
 ROLLOUT_N=${ROLLOUT_N:-5}
 TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-10}
 PROJECT_NAME=${PROJECT_NAME:-GRPO-Qwen4}
-EXPERIMENT_NAME=${EXPERIMENT_NAME:-qwen4-frozen-ngram-$target}
+ENABLE_R3=${ENABLE_R3:-0}
+case "$ENABLE_R3" in
+    0) suffix="" ;;
+    1) suffix="-r3" ;;
+    *) echo "ENABLE_R3 must be 0 or 1" >&2; exit 2 ;;
+esac
+EXPERIMENT_NAME=${EXPERIMENT_NAME:-qwen4-frozen-ngram-$target$suffix}
 LOG_DIR=${LOG_DIR:-logs}
 CHECKPOINT_DIR=${CHECKPOINT_DIR:-$root/checkpoints/$EXPERIMENT_NAME}
 
@@ -64,7 +71,7 @@ if (( !dry_run )); then
         if [[ ! -f "$path" ]]; then echo "File not found: $path" >&2; exit 1; fi
     done
     mkdir -p "$LOG_DIR"
-    python3 - "$MODEL_PATH/config.json" <<'CHECK'
+    python3 - "$MODEL_PATH/config.json" "$ENABLE_R3" <<'CHECK'
 import json
 import sys
 from importlib.util import find_spec
@@ -81,6 +88,13 @@ for package in ("verl", "fsdp_turbo", "vllm", "vllm_ascend"):
     print(package, spec.origin)
 
 from fsdp_turbo.models.qwen.qwen4_moe import Qwen4MoeForConditionalGeneration
+
+if sys.argv[2] == "1":
+    from fsdp_turbo.models.qwen.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextTopKRouter
+    from fsdp_turbo.rl_accelerate.router_replay import resolve_router_replay
+
+    if "resolve_router_replay" not in Qwen4MoeTextTopKRouter.forward.__code__.co_names:
+        raise RuntimeError("ENABLE_R3 requires the native Qwen4 replay router in FSDP-Turbo")
 CHECK
     hf_modules_cache=$(python3 -c 'from transformers.utils import HF_MODULES_CACHE; print(HF_MODULES_CACHE)')
     export PYTHONPATH="$PYTHONPATH:$hf_modules_cache"
@@ -113,6 +127,14 @@ model_args=(
     actor_rollout_ref.actor.fsdp_config.use_torch_compile=False
     actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.fsdp_plan.output_dtype=null
 )
+if [[ $ENABLE_R3 == 1 ]]; then
+    model_args+=(
+        '+actor_rollout_ref.actor.fsdp_config.router_replay={_target_:verl.workers.config.EngineRouterReplayConfig,mode:R3}'
+        "+actor_rollout_ref.actor.fsdp_config.turbo_config.rl_accelerate.router_replay_plan.apply_modules=['${layers}.mlp.gate']"
+        +actor_rollout_ref.actor.fsdp_config.turbo_config.rl_accelerate.router_replay_plan.num_experts=256
+        actor_rollout_ref.rollout.enable_rollout_routing_replay=True
+    )
+fi
 if [[ $target == a5 ]]; then
     model_args+=(
         +actor_rollout_ref.model.override_config.text_config.gdn_implementation=ascendc

@@ -18,11 +18,14 @@ run_phase() {
         '+ray_kwargs.ray_init.runtime_env.env_vars.VERL_LOGGING_LEVEL="INFO"'
     python3 - "$steps" "$LOG_DIR"/*.log <<'PY'
 import math
+import os
 import re
 import sys
 
 _, target, log_path = sys.argv
 steps = []
+replay = os.environ.get("ENABLE_R3") == "1"
+phases = set()
 frozen = rollout_loaded = False
 with open(log_path, errors="replace") as log:
     for line in log:
@@ -30,6 +33,8 @@ with open(log_path, errors="replace") as log:
             frozen = True
         if "Engram/PLE tensor(s) from safetensors" in line:
             rollout_loaded = True
+        if "[Q4_R3]" in line and "gates=40 logits=torch.float32" in line:
+            phases.add(line.split("phase=")[1].split()[0])
         if " - training/global_step:" not in line:
             continue
         metrics = dict(re.findall(r" - ([\w/]+):([^\s]+)", line))
@@ -39,6 +44,10 @@ with open(log_path, errors="replace") as log:
                 raise ValueError(f"Non-finite {name} at step {steps[-1]}")
         if float(metrics["training/rollout_probs_diff_valid"]) != 1:
             raise ValueError("Missing valid rollout log-probabilities")
+        if replay and float(metrics["actor/old_logprobs_mismatch_count"]) != 0:
+            raise ValueError("Replayed actor log-probabilities differ from old_log_prob")
+if replay and phases != {"old_log_prob", "update_actor"}:
+    raise ValueError(f"Expected 40 replayed gates and FP32 logits in both phases, got {phases}")
 if not frozen:
     raise ValueError("Missing frozen CPU n-gram initialization")
 if not rollout_loaded:
